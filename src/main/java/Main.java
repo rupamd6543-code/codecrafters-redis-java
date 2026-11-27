@@ -7,15 +7,24 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 public class Main {
-  // 1. Add this map to store key-value pairs across client threads
-  private static final Map<String, String> store = new ConcurrentHashMap<>();
+  // Store both the value and its expiration timestamp (in ms)
+  private static class Entry {
+    final String value;
+    final long expiresAt; // -1 means no expiry
+
+    Entry(String value, long expiresAt) {
+      this.value = value;
+      this.expiresAt = expiresAt;
+    }
+  }
+
+  private static final Map<String, Entry> store = new ConcurrentHashMap<>();
 
   public static void main(String[] args) {
     int port = 6379;
     try (ServerSocket serverSocket = new ServerSocket(port)) {
       serverSocket.setReuseAddress(true);
 
-      // Continuously accept new client connections
       while (true) {
         Socket clientSocket = serverSocket.accept();
         new Thread(() -> handleClient(clientSocket)).start();
@@ -40,7 +49,6 @@ public class Main {
         if (parts.length >= 3) {
           String command = parts[2].toUpperCase();
 
-          // 2. Replace your old if/else block with this updated one
           if (command.equals("PING")) {
             outputStream.write("+PONG\r\n".getBytes());
           } else if (command.equals("ECHO") && parts.length >= 5) {
@@ -50,14 +58,33 @@ public class Main {
           } else if (command.equals("SET") && parts.length >= 7) {
             String key = parts[4];
             String value = parts[6];
-            store.put(key, value);
+            long expiresAt = -1;
+
+            // Check for optional PX (milliseconds) or EX (seconds)
+            if (parts.length >= 11) {
+              String option = parts[8].toUpperCase();
+              long duration = Long.parseLong(parts[10]);
+              if (option.equals("PX")) {
+                expiresAt = System.currentTimeMillis() + duration;
+              } else if (option.equals("EX")) {
+                expiresAt = System.currentTimeMillis() + (duration * 1000);
+              }
+            }
+
+            store.put(key, new Entry(value, expiresAt));
             outputStream.write("+OK\r\n".getBytes());
           } else if (command.equals("GET") && parts.length >= 5) {
             String key = parts[4];
-            String value = store.get(key);
-            if (value != null) {
-              String response = "$" + value.length() + "\r\n" + value + "\r\n";
-              outputStream.write(response.getBytes());
+            Entry entry = store.get(key);
+
+            if (entry != null) {
+              if (entry.expiresAt != -1 && System.currentTimeMillis() > entry.expiresAt) {
+                store.remove(key);
+                outputStream.write("$-1\r\n".getBytes());
+              } else {
+                String response = "$" + entry.value.length() + "\r\n" + entry.value + "\r\n";
+                outputStream.write(response.getBytes());
+              }
             } else {
               outputStream.write("$-1\r\n".getBytes());
             }
