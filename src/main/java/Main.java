@@ -20,20 +20,40 @@ public class Main {
     }
   }
 
-  private static void handleClient(Socket clientSocket) {
+ private static void handleClient(Socket clientSocket) {
     try (clientSocket;
-         InputStream inputStream = clientSocket.getInputStream();
-         OutputStream outputStream = clientSocket.getOutputStream()) {
+        InputStream inputStream = clientSocket.getInputStream();
+        OutputStream outputStream = clientSocket.getOutputStream()) {
 
       byte[] buffer = new byte[1024];
       int bytesRead;
 
       while ((bytesRead = inputStream.read(buffer)) != -1) {
-        outputStream.write("+PONG\r\n".getBytes());
-        outputStream.flush();
+        String request = new String(buffer, 0, bytesRead);
+        String[] parts = request.split("\r\n");
+
+        // RESP array format for ["ECHO", "hey"]:
+        // parts[0] = "*2"
+        // parts[1] = "$4"
+        // parts[2] = "ECHO"
+        // parts[3] = "$3"
+        // parts[4] = "hey"
+        if (parts.length >= 3) {
+          String command = parts[2].toUpperCase();
+
+          if (command.equals("PING")) {
+            outputStream.write("+PONG\r\n".getBytes());
+          } else if (command.equals("ECHO") && parts.length >= 5) {
+            String arg = parts[4];
+            String response = "$" + arg.length() + "\r\n" + arg + "\r\n";
+            outputStream.write(response.getBytes());
+          }
+          outputStream.flush();
+        }
       }
     } catch (IOException e) {
       System.out.println("IOException: " + e.getMessage());
     }
+   
   }
 }
