@@ -3,11 +3,13 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 public class Main {
-  // Store both the value and its expiration timestamp (in ms)
   private static class Entry {
     final String value;
     final long expiresAt; // -1 means no expiry
@@ -19,6 +21,7 @@ public class Main {
   }
 
   private static final Map<String, Entry> store = new ConcurrentHashMap<>();
+  private static final Map<String, List<String>> listStore = new ConcurrentHashMap<>();
 
   public static void main(String[] args) {
     int port = 6379;
@@ -60,7 +63,6 @@ public class Main {
             String value = parts[6];
             long expiresAt = -1;
 
-            // Check for optional PX (milliseconds) or EX (seconds)
             if (parts.length >= 11) {
               String option = parts[8].toUpperCase();
               long duration = Long.parseLong(parts[10]);
@@ -88,6 +90,22 @@ public class Main {
             } else {
               outputStream.write("$-1\r\n".getBytes());
             }
+          } else if (command.equals("RPUSH") && parts.length >= 7) {
+            String key = parts[4];
+            List<String> list = listStore.computeIfAbsent(
+                key, k -> Collections.synchronizedList(new ArrayList<>()));
+
+            int newSize;
+            synchronized (list) {
+              // Loop handles both single element (parts[6]) and multiple elements (parts[6], parts[8], ...)
+              for (int i = 6; i < parts.length; i += 2) {
+                list.add(parts[i]);
+              }
+              newSize = list.size();
+            }
+
+            String response = ":" + newSize + "\r\n";
+            outputStream.write(response.getBytes());
           }
           outputStream.flush();
         }
