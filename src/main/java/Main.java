@@ -68,6 +68,9 @@ public class Main {
         InputStream in = clientSocket.getInputStream();
         OutputStream out = clientSocket.getOutputStream()) {
 
+      boolean inTransaction = false;
+      List<List<String>> txQueue = new ArrayList<>();
+
       while (true) {
         List<String> cmdArgs = readRespCommand(in);
         if (cmdArgs == null) {
@@ -79,391 +82,484 @@ public class Main {
 
         String command = cmdArgs.get(0).toUpperCase();
 
-        if (command.equals("PING")) {
-          writeSimpleString(out, "PONG");
-
-        } else if (command.equals("ECHO") && cmdArgs.size() >= 2) {
-          writeBulkString(out, cmdArgs.get(1));
-
-        } else if (command.equals("SET") && cmdArgs.size() >= 3) {
-          String key = cmdArgs.get(1);
-          String value = cmdArgs.get(2);
-          long expiresAt = -1;
-
-          if (cmdArgs.size() >= 5) {
-            String option = cmdArgs.get(3).toUpperCase();
-            long duration = Long.parseLong(cmdArgs.get(4));
-            if (option.equals("PX")) {
-              expiresAt = System.currentTimeMillis() + duration;
-            } else if (option.equals("EX")) {
-              expiresAt = System.currentTimeMillis() + (duration * 1000);
-            }
-          }
-
-          store.put(key, new Entry(value, expiresAt));
-          writeSimpleString(out, "OK");
-
-        } else if (command.equals("GET") && cmdArgs.size() >= 2) {
-          String key = cmdArgs.get(1);
-          Entry entry = store.get(key);
-
-          if (entry != null) {
-            if (entry.expiresAt != -1 && System.currentTimeMillis() > entry.expiresAt) {
-              store.remove(key);
-              out.write("$-1\r\n".getBytes(StandardCharsets.UTF_8));
-            } else {
-              writeBulkString(out, entry.value);
-            }
+        if (command.equals("MULTI")) {
+          if (inTransaction) {
+            writeError(out, "ERR MULTI calls can not be nested");
           } else {
-            out.write("$-1\r\n".getBytes(StandardCharsets.UTF_8));
+            inTransaction = true;
+            txQueue.clear();
+            writeSimpleString(out, "OK");
           }
-
-        } else if (command.equals("TYPE") && cmdArgs.size() >= 2) {
-          String key = cmdArgs.get(1);
-          Entry entry = store.get(key);
-
-          if (entry != null) {
-            if (entry.expiresAt != -1 && System.currentTimeMillis() > entry.expiresAt) {
-              store.remove(key);
-              writeSimpleString(out, "none");
-            } else {
-              writeSimpleString(out, "string");
-            }
-          } else {
-            boolean isList;
-            synchronized (listLock) {
-              List<String> list = listStore.get(key);
-              isList = (list != null && !list.isEmpty());
-            }
-            if (isList) {
-              writeSimpleString(out, "list");
-            } else {
-              boolean isStream;
-              synchronized (streamLock) {
-                StreamData s = streamStore.get(key);
-                isStream = (s != null && !s.entries.isEmpty());
-              }
-              writeSimpleString(out, isStream ? "stream" : "none");
-            }
-          }
-
-        } else if (command.equals("RPUSH") && cmdArgs.size() >= 3) {
-          String key = cmdArgs.get(1);
-          int newSize;
-          synchronized (listLock) {
-            List<String> list = listStore.computeIfAbsent(
-                key, k -> Collections.synchronizedList(new ArrayList<>()));
-            for (int i = 2; i < cmdArgs.size(); i++) {
-              list.add(cmdArgs.get(i));
-            }
-            newSize = list.size();
-            listLock.notifyAll();
-          }
-          out.write((":" + newSize + "\r\n").getBytes(StandardCharsets.UTF_8));
-
-        } else if (command.equals("LPUSH") && cmdArgs.size() >= 3) {
-          String key = cmdArgs.get(1);
-          int newSize;
-          synchronized (listLock) {
-            List<String> list = listStore.computeIfAbsent(
-                key, k -> Collections.synchronizedList(new ArrayList<>()));
-            for (int i = 2; i < cmdArgs.size(); i++) {
-              list.add(0, cmdArgs.get(i));
-            }
-            newSize = list.size();
-            listLock.notifyAll();
-          }
-          out.write((":" + newSize + "\r\n").getBytes(StandardCharsets.UTF_8));
-
-        } else if (command.equals("LRANGE") && cmdArgs.size() >= 4) {
-          String key = cmdArgs.get(1);
-          int start = Integer.parseInt(cmdArgs.get(2));
-          int stop = Integer.parseInt(cmdArgs.get(3));
-
-          synchronized (listLock) {
-            List<String> list = listStore.get(key);
-            if (list == null) {
-              out.write("*0\r\n".getBytes(StandardCharsets.UTF_8));
-            } else {
-              int size = list.size();
-              if (start < 0) start = size + start;
-              if (stop < 0) stop = size + stop;
-              if (start < 0) start = 0;
-
-              if (start >= size || start > stop || stop < 0) {
-                out.write("*0\r\n".getBytes(StandardCharsets.UTF_8));
-              } else {
-                int actualStop = Math.min(stop, size - 1);
-                List<String> slice = list.subList(start, actualStop + 1);
-                writeStringArray(out, slice);
-              }
-            }
-          }
-
-        } else if (command.equals("LLEN") && cmdArgs.size() >= 2) {
-          String key = cmdArgs.get(1);
-          synchronized (listLock) {
-            List<String> list = listStore.get(key);
-            int size = (list == null) ? 0 : list.size();
-            out.write((":" + size + "\r\n").getBytes(StandardCharsets.UTF_8));
-          }
-
-        } else if (command.equals("LPOP") && cmdArgs.size() >= 2) {
-          String key = cmdArgs.get(1);
-          boolean hasCount = cmdArgs.size() >= 3;
-          int count = hasCount ? Integer.parseInt(cmdArgs.get(2)) : 1;
-
-          synchronized (listLock) {
-            List<String> list = listStore.get(key);
-            if (list == null || list.isEmpty()) {
-              out.write((hasCount ? "*0\r\n" : "$-1\r\n").getBytes(StandardCharsets.UTF_8));
-            } else if (!hasCount) {
-              String removed = list.remove(0);
-              writeBulkString(out, removed);
-            } else {
-              int actualCount = Math.min(count, list.size());
-              List<String> removedItems = new ArrayList<>(actualCount);
-              for (int i = 0; i < actualCount; i++) {
-                removedItems.add(list.remove(0));
-              }
-              writeStringArray(out, removedItems);
-            }
-          }
-
-        } else if (command.equals("BLPOP") && cmdArgs.size() >= 3) {
-          double timeoutSec = Double.parseDouble(cmdArgs.get(cmdArgs.size() - 1));
-          long timeoutMs = (long) (timeoutSec * 1000);
-          long deadline = (timeoutMs == 0) ? Long.MAX_VALUE : System.currentTimeMillis() + timeoutMs;
-
-          List<String> keys = cmdArgs.subList(1, cmdArgs.size() - 1);
-          String foundKey = null;
-          String poppedValue = null;
-
-          synchronized (listLock) {
-            while (true) {
-              for (String k : keys) {
-                List<String> list = listStore.get(k);
-                if (list != null && !list.isEmpty()) {
-                  foundKey = k;
-                  poppedValue = list.remove(0);
-                  break;
-                }
-              }
-
-              if (foundKey != null) {
-                break;
-              }
-
-              long remaining = deadline - System.currentTimeMillis();
-              if (timeoutMs > 0 && remaining <= 0) {
-                break;
-              }
-
-              try {
-                if (timeoutMs == 0) {
-                  listLock.wait();
-                } else {
-                  listLock.wait(remaining);
-                }
-              } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                break;
-              }
-            }
-          }
-
-          if (foundKey != null && poppedValue != null) {
-            writeStringArray(out, List.of(foundKey, poppedValue));
-          } else {
-            out.write("*-1\r\n".getBytes(StandardCharsets.UTF_8));
-          }
-
-        } else if (command.equals("XADD") && cmdArgs.size() >= 5 && (cmdArgs.size() - 3) % 2 == 0) {
-          String key = cmdArgs.get(1);
-          String rawId = cmdArgs.get(2);
-
-          Map<String, String> fields = new LinkedHashMap<>();
-          for (int i = 3; i < cmdArgs.size(); i += 2) {
-            fields.put(cmdArgs.get(i), cmdArgs.get(i + 1));
-          }
-
-          String errorMsg = null;
-          String createdId = null;
-
-          synchronized (streamLock) {
-            StreamData stream = streamStore.computeIfAbsent(key, k -> new StreamData());
-            long ms;
-            long seq;
-
-            if (rawId.equals("*")) {
-              ms = System.currentTimeMillis();
-              if (stream.lastMs == ms) {
-                seq = stream.lastSeq + 1;
-              } else if (ms > stream.lastMs) {
-                seq = 0;
-              } else {
-                ms = stream.lastMs;
-                seq = stream.lastSeq + 1;
-              }
-            } else if (rawId.endsWith("-*")) {
-              String msPart = rawId.substring(0, rawId.length() - 2);
-              ms = Long.parseLong(msPart);
-              if (stream.lastMs == ms) {
-                seq = stream.lastSeq + 1;
-              } else if (ms > stream.lastMs) {
-                seq = (ms == 0) ? 1 : 0;
-              } else {
-                errorMsg = "ERR The ID specified in XADD is equal or smaller than the target stream top item";
-                seq = -1;
-              }
-            } else {
-              String[] parts = rawId.split("-", 2);
-              if (parts.length != 2) {
-                errorMsg = "ERR Invalid stream ID specified as stream command argument";
-                ms = -1;
-                seq = -1;
-              } else {
-                ms = Long.parseLong(parts[0]);
-                seq = Long.parseLong(parts[1]);
-
-                if (ms == 0 && seq == 0) {
-                  errorMsg = "ERR The ID specified in XADD must be greater than 0-0";
-                } else if (stream.lastMs != -1
-                    && (ms < stream.lastMs || (ms == stream.lastMs && seq <= stream.lastSeq))) {
-                  errorMsg = "ERR The ID specified in XADD is equal or smaller than the target stream top item";
-                }
-              }
-            }
-
-            if (errorMsg == null) {
-              StreamEntry newEntry = new StreamEntry(ms, seq, fields);
-              stream.entries.add(newEntry);
-              stream.lastMs = ms;
-              stream.lastSeq = seq;
-              createdId = newEntry.id;
-              streamLock.notifyAll();
-            }
-          }
-
-          if (errorMsg != null) {
-            writeError(out, errorMsg);
-          } else {
-            writeBulkString(out, createdId);
-          }
-
-        } else if (command.equals("XRANGE") && cmdArgs.size() >= 4) {
-          String key = cmdArgs.get(1);
-          String startStr = cmdArgs.get(2);
-          String endStr = cmdArgs.get(3);
-
-          long startMs = startStr.equals("-") ? Long.MIN_VALUE : parseRangeIdMs(startStr, true);
-          long startSeq = startStr.equals("-") ? 0L : parseRangeIdSeq(startStr, true);
-          long endMs = endStr.equals("+") ? Long.MAX_VALUE : parseRangeIdMs(endStr, false);
-          long endSeq = endStr.equals("+") ? Long.MAX_VALUE : parseRangeIdSeq(endStr, false);
-
-          List<StreamEntry> matched = new ArrayList<>();
-          synchronized (streamLock) {
-            StreamData stream = streamStore.get(key);
-            if (stream != null) {
-              for (StreamEntry entry : stream.entries) {
-                if (compareId(entry.ms, entry.seq, startMs, startSeq) >= 0
-                    && compareId(entry.ms, entry.seq, endMs, endSeq) <= 0) {
-                  matched.add(entry);
-                }
-              }
-            }
-          }
-
-          writeStreamEntries(out, matched);
-
-        } else if (command.equals("XREAD") && cmdArgs.size() >= 4) {
-          int idx = 1;
-          Long blockMs = null;
-
-          if (cmdArgs.get(idx).equalsIgnoreCase("BLOCK")) {
-            if (cmdArgs.size() < idx + 4) {
-              continue;
-            }
-            blockMs = Long.parseLong(cmdArgs.get(idx + 1));
-            idx += 2;
-          }
-
-          if (!cmdArgs.get(idx).equalsIgnoreCase("STREAMS")) {
-            continue;
-          }
-          idx += 1;
-
-          int remainingArgs = cmdArgs.size() - idx;
-          if (remainingArgs < 2 || remainingArgs % 2 != 0) {
-            continue;
-          }
-
-          int streamCount = remainingArgs / 2;
-          List<String> keys = new ArrayList<>(streamCount);
-          List<String> ids = new ArrayList<>(streamCount);
-          for (int i = 0; i < streamCount; i++) {
-            keys.add(cmdArgs.get(idx + i));
-            ids.add(cmdArgs.get(idx + streamCount + i));
-          }
-
-          long deadline = (blockMs == null || blockMs == 0)
-              ? Long.MAX_VALUE
-              : System.currentTimeMillis() + blockMs;
-
-          List<StreamResult> results;
-          synchronized (streamLock) {
-            List<long[]> resolvedBounds = new ArrayList<>(streamCount);
-            for (int i = 0; i < streamCount; i++) {
-              String idStr = ids.get(i);
-              if (idStr.equals("$")) {
-                StreamData s = streamStore.get(keys.get(i));
-                if (s != null && s.lastMs != -1) {
-                  resolvedBounds.add(new long[] {s.lastMs, s.lastSeq});
-                } else {
-                  resolvedBounds.add(new long[] {-1L, -1L});
-                }
-              } else {
-                long ms = parseRangeIdMs(idStr, true);
-                long seq = parseRangeIdSeq(idStr, true);
-                resolvedBounds.add(new long[] {ms, seq});
-              }
-            }
-
-            while (true) {
-              results = collectXReadResults(keys, resolvedBounds);
-              if (!results.isEmpty() || blockMs == null) {
-                break;
-              }
-
-              long waitRemaining = deadline - System.currentTimeMillis();
-              if (blockMs > 0 && waitRemaining <= 0) {
-                break;
-              }
-
-              try {
-                if (blockMs == 0) {
-                  streamLock.wait();
-                } else {
-                  streamLock.wait(waitRemaining);
-                }
-              } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                break;
-              }
-            }
-          }
-
-          if (results.isEmpty()) {
-            out.write("*-1\r\n".getBytes(StandardCharsets.UTF_8));
-          } else {
-            writeXReadResults(out, results);
-          }
+          out.flush();
+          continue;
         }
 
+        if (command.equals("EXEC")) {
+          if (!inTransaction) {
+            writeError(out, "ERR EXEC without MULTI");
+          } else {
+            inTransaction = false;
+            List<List<String>> commandsToRun = new ArrayList<>(txQueue);
+            txQueue.clear();
+
+            out.write(("*" + commandsToRun.size() + "\r\n").getBytes(StandardCharsets.UTF_8));
+            for (List<String> queuedCmd : commandsToRun) {
+              ByteArrayOutputStream cmdOut = new ByteArrayOutputStream();
+              executeCommand(queuedCmd, cmdOut);
+              out.write(cmdOut.toByteArray());
+            }
+          }
+          out.flush();
+          continue;
+        }
+
+        if (command.equals("DISCARD")) {
+          if (!inTransaction) {
+            writeError(out, "ERR DISCARD without MULTI");
+          } else {
+            inTransaction = false;
+            txQueue.clear();
+            writeSimpleString(out, "OK");
+          }
+          out.flush();
+          continue;
+        }
+
+        if (inTransaction) {
+          txQueue.add(cmdArgs);
+          writeSimpleString(out, "QUEUED");
+          out.flush();
+          continue;
+        }
+
+        executeCommand(cmdArgs, out);
         out.flush();
       }
     } catch (IOException e) {
       System.out.println("IOException: " + e.getMessage());
+    }
+  }
+
+  private static void executeCommand(List<String> cmdArgs, OutputStream out) throws IOException {
+    String command = cmdArgs.get(0).toUpperCase();
+
+    if (command.equals("PING")) {
+      writeSimpleString(out, "PONG");
+
+    } else if (command.equals("ECHO") && cmdArgs.size() >= 2) {
+      writeBulkString(out, cmdArgs.get(1));
+
+    } else if (command.equals("SET") && cmdArgs.size() >= 3) {
+      String key = cmdArgs.get(1);
+      String value = cmdArgs.get(2);
+      long expiresAt = -1;
+
+      if (cmdArgs.size() >= 5) {
+        String option = cmdArgs.get(3).toUpperCase();
+        long duration = Long.parseLong(cmdArgs.get(4));
+        if (option.equals("PX")) {
+          expiresAt = System.currentTimeMillis() + duration;
+        } else if (option.equals("EX")) {
+          expiresAt = System.currentTimeMillis() + (duration * 1000);
+        }
+      }
+
+      store.put(key, new Entry(value, expiresAt));
+      writeSimpleString(out, "OK");
+
+    } else if (command.equals("GET") && cmdArgs.size() >= 2) {
+      String key = cmdArgs.get(1);
+      Entry entry = store.get(key);
+
+      if (entry != null) {
+        if (entry.expiresAt != -1 && System.currentTimeMillis() > entry.expiresAt) {
+          store.remove(key);
+          out.write("$-1\r\n".getBytes(StandardCharsets.UTF_8));
+        } else {
+          writeBulkString(out, entry.value);
+        }
+      } else {
+        out.write("$-1\r\n".getBytes(StandardCharsets.UTF_8));
+      }
+
+    } else if (command.equals("INCR") && cmdArgs.size() >= 2) {
+      String key = cmdArgs.get(1);
+      final String[] errorHolder = new String[1];
+      final long[] newValHolder = new long[1];
+
+      store.compute(
+          key,
+          (k, existing) -> {
+            long now = System.currentTimeMillis();
+            if (existing == null || (existing.expiresAt != -1 && now > existing.expiresAt)) {
+              newValHolder[0] = 1L;
+              return new Entry("1", -1);
+            }
+            try {
+              long current = Long.parseLong(existing.value);
+              long next = Math.addExact(current, 1L);
+              newValHolder[0] = next;
+              return new Entry(String.valueOf(next), existing.expiresAt);
+            } catch (NumberFormatException | ArithmeticException e) {
+              errorHolder[0] = "ERR value is not an integer or out of range";
+              return existing;
+            }
+          });
+
+      if (errorHolder[0] != null) {
+        writeError(out, errorHolder[0]);
+      } else {
+        out.write((":" + newValHolder[0] + "\r\n").getBytes(StandardCharsets.UTF_8));
+      }
+
+    } else if (command.equals("TYPE") && cmdArgs.size() >= 2) {
+      String key = cmdArgs.get(1);
+      Entry entry = store.get(key);
+
+      if (entry != null) {
+        if (entry.expiresAt != -1 && System.currentTimeMillis() > entry.expiresAt) {
+          store.remove(key);
+          writeSimpleString(out, "none");
+        } else {
+          writeSimpleString(out, "string");
+        }
+      } else {
+        boolean isList;
+        synchronized (listLock) {
+          List<String> list = listStore.get(key);
+          isList = (list != null && !list.isEmpty());
+        }
+        if (isList) {
+          writeSimpleString(out, "list");
+        } else {
+          boolean isStream;
+          synchronized (streamLock) {
+            StreamData s = streamStore.get(key);
+            isStream = (s != null && !s.entries.isEmpty());
+          }
+          writeSimpleString(out, isStream ? "stream" : "none");
+        }
+      }
+
+    } else if (command.equals("RPUSH") && cmdArgs.size() >= 3) {
+      String key = cmdArgs.get(1);
+      int newSize;
+      synchronized (listLock) {
+        List<String> list =
+            listStore.computeIfAbsent(key, k -> Collections.synchronizedList(new ArrayList<>()));
+        for (int i = 2; i < cmdArgs.size(); i++) {
+          list.add(cmdArgs.get(i));
+        }
+        newSize = list.size();
+        listLock.notifyAll();
+      }
+      out.write((":" + newSize + "\r\n").getBytes(StandardCharsets.UTF_8));
+
+    } else if (command.equals("LPUSH") && cmdArgs.size() >= 3) {
+      String key = cmdArgs.get(1);
+      int newSize;
+      synchronized (listLock) {
+        List<String> list =
+            listStore.computeIfAbsent(key, k -> Collections.synchronizedList(new ArrayList<>()));
+        for (int i = 2; i < cmdArgs.size(); i++) {
+          list.add(0, cmdArgs.get(i));
+        }
+        newSize = list.size();
+        listLock.notifyAll();
+      }
+      out.write((":" + newSize + "\r\n").getBytes(StandardCharsets.UTF_8));
+
+    } else if (command.equals("LRANGE") && cmdArgs.size() >= 4) {
+      String key = cmdArgs.get(1);
+      int start = Integer.parseInt(cmdArgs.get(2));
+      int stop = Integer.parseInt(cmdArgs.get(3));
+
+      synchronized (listLock) {
+        List<String> list = listStore.get(key);
+        if (list == null) {
+          out.write("*0\r\n".getBytes(StandardCharsets.UTF_8));
+        } else {
+          int size = list.size();
+          if (start < 0) start = size + start;
+          if (stop < 0) stop = size + stop;
+          if (start < 0) start = 0;
+
+          if (start >= size || start > stop || stop < 0) {
+            out.write("*0\r\n".getBytes(StandardCharsets.UTF_8));
+          } else {
+            int actualStop = Math.min(stop, size - 1);
+            List<String> slice = list.subList(start, actualStop + 1);
+            writeStringArray(out, slice);
+          }
+        }
+      }
+
+    } else if (command.equals("LLEN") && cmdArgs.size() >= 2) {
+      String key = cmdArgs.get(1);
+      synchronized (listLock) {
+        List<String> list = listStore.get(key);
+        int size = (list == null) ? 0 : list.size();
+        out.write((":" + size + "\r\n").getBytes(StandardCharsets.UTF_8));
+      }
+
+    } else if (command.equals("LPOP") && cmdArgs.size() >= 2) {
+      String key = cmdArgs.get(1);
+      boolean hasCount = cmdArgs.size() >= 3;
+      int count = hasCount ? Integer.parseInt(cmdArgs.get(2)) : 1;
+
+      synchronized (listLock) {
+        List<String> list = listStore.get(key);
+        if (list == null || list.isEmpty()) {
+          out.write((hasCount ? "*0\r\n" : "$-1\r\n").getBytes(StandardCharsets.UTF_8));
+        } else if (!hasCount) {
+          String removed = list.remove(0);
+          writeBulkString(out, removed);
+        } else {
+          int actualCount = Math.min(count, list.size());
+          List<String> removedItems = new ArrayList<>(actualCount);
+          for (int i = 0; i < actualCount; i++) {
+            removedItems.add(list.remove(0));
+          }
+          writeStringArray(out, removedItems);
+        }
+      }
+
+    } else if (command.equals("BLPOP") && cmdArgs.size() >= 3) {
+      double timeoutSec = Double.parseDouble(cmdArgs.get(cmdArgs.size() - 1));
+      long timeoutMs = (long) (timeoutSec * 1000);
+      long deadline = (timeoutMs == 0) ? Long.MAX_VALUE : System.currentTimeMillis() + timeoutMs;
+
+      List<String> keys = cmdArgs.subList(1, cmdArgs.size() - 1);
+      String foundKey = null;
+      String poppedValue = null;
+
+      synchronized (listLock) {
+        while (true) {
+          for (String k : keys) {
+            List<String> list = listStore.get(k);
+            if (list != null && !list.isEmpty()) {
+              foundKey = k;
+              poppedValue = list.remove(0);
+              break;
+            }
+          }
+
+          if (foundKey != null) {
+            break;
+          }
+
+          long remaining = deadline - System.currentTimeMillis();
+          if (timeoutMs > 0 && remaining <= 0) {
+            break;
+          }
+
+          try {
+            if (timeoutMs == 0) {
+              listLock.wait();
+            } else {
+              listLock.wait(remaining);
+            }
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            break;
+          }
+        }
+      }
+
+      if (foundKey != null && poppedValue != null) {
+        writeStringArray(out, List.of(foundKey, poppedValue));
+      } else {
+        out.write("*-1\r\n".getBytes(StandardCharsets.UTF_8));
+      }
+
+    } else if (command.equals("XADD") && cmdArgs.size() >= 5 && (cmdArgs.size() - 3) % 2 == 0) {
+      String key = cmdArgs.get(1);
+      String rawId = cmdArgs.get(2);
+
+      Map<String, String> fields = new LinkedHashMap<>();
+      for (int i = 3; i < cmdArgs.size(); i += 2) {
+        fields.put(cmdArgs.get(i), cmdArgs.get(i + 1));
+      }
+
+      String errorMsg = null;
+      String createdId = null;
+
+      synchronized (streamLock) {
+        StreamData stream = streamStore.computeIfAbsent(key, k -> new StreamData());
+        long ms;
+        long seq;
+
+        if (rawId.equals("*")) {
+          ms = System.currentTimeMillis();
+          if (stream.lastMs == ms) {
+            seq = stream.lastSeq + 1;
+          } else if (ms > stream.lastMs) {
+            seq = 0;
+          } else {
+            ms = stream.lastMs;
+            seq = stream.lastSeq + 1;
+          }
+        } else if (rawId.endsWith("-*")) {
+          String msPart = rawId.substring(0, rawId.length() - 2);
+          ms = Long.parseLong(msPart);
+          if (stream.lastMs == ms) {
+            seq = stream.lastSeq + 1;
+          } else if (ms > stream.lastMs) {
+            seq = (ms == 0) ? 1 : 0;
+          } else {
+            errorMsg =
+                "ERR The ID specified in XADD is equal or smaller than the target stream top item";
+            seq = -1;
+          }
+        } else {
+          String[] parts = rawId.split("-", 2);
+          if (parts.length != 2) {
+            errorMsg = "ERR Invalid stream ID specified as stream command argument";
+            ms = -1;
+            seq = -1;
+          } else {
+            ms = Long.parseLong(parts[0]);
+            seq = Long.parseLong(parts[1]);
+
+            if (ms == 0 && seq == 0) {
+              errorMsg = "ERR The ID specified in XADD must be greater than 0-0";
+            } else if (stream.lastMs != -1
+                && (ms < stream.lastMs || (ms == stream.lastMs && seq <= stream.lastSeq))) {
+              errorMsg =
+                  "ERR The ID specified in XADD is equal or smaller than the target stream top item";
+            }
+          }
+        }
+
+        if (errorMsg == null) {
+          StreamEntry newEntry = new StreamEntry(ms, seq, fields);
+          stream.entries.add(newEntry);
+          stream.lastMs = ms;
+          stream.lastSeq = seq;
+          createdId = newEntry.id;
+          streamLock.notifyAll();
+        }
+      }
+
+      if (errorMsg != null) {
+        writeError(out, errorMsg);
+      } else {
+        writeBulkString(out, createdId);
+      }
+
+    } else if (command.equals("XRANGE") && cmdArgs.size() >= 4) {
+      String key = cmdArgs.get(1);
+      String startStr = cmdArgs.get(2);
+      String endStr = cmdArgs.get(3);
+
+      long startMs = startStr.equals("-") ? Long.MIN_VALUE : parseRangeIdMs(startStr, true);
+      long startSeq = startStr.equals("-") ? 0L : parseRangeIdSeq(startStr, true);
+      long endMs = endStr.equals("+") ? Long.MAX_VALUE : parseRangeIdMs(endStr, false);
+      long endSeq = endStr.equals("+") ? Long.MAX_VALUE : parseRangeIdSeq(endStr, false);
+
+      List<StreamEntry> matched = new ArrayList<>();
+      synchronized (streamLock) {
+        StreamData stream = streamStore.get(key);
+        if (stream != null) {
+          for (StreamEntry entry : stream.entries) {
+            if (compareId(entry.ms, entry.seq, startMs, startSeq) >= 0
+                && compareId(entry.ms, entry.seq, endMs, endSeq) <= 0) {
+              matched.add(entry);
+            }
+          }
+        }
+      }
+
+      writeStreamEntries(out, matched);
+
+    } else if (command.equals("XREAD") && cmdArgs.size() >= 4) {
+      int idx = 1;
+      Long blockMs = null;
+
+      if (cmdArgs.get(idx).equalsIgnoreCase("BLOCK")) {
+        if (cmdArgs.size() < idx + 4) {
+          writeError(out, "ERR syntax error");
+          return;
+        }
+        blockMs = Long.parseLong(cmdArgs.get(idx + 1));
+        idx += 2;
+      }
+
+      if (!cmdArgs.get(idx).equalsIgnoreCase("STREAMS")) {
+        writeError(out, "ERR syntax error");
+        return;
+      }
+      idx += 1;
+
+      int remainingArgs = cmdArgs.size() - idx;
+      if (remainingArgs < 2 || remainingArgs % 2 != 0) {
+        writeError(out, "ERR Unbalanced XREAD list of streams: for each stream key an ID or '$' must be specified.");
+        return;
+      }
+
+      int streamCount = remainingArgs / 2;
+      List<String> keys = new ArrayList<>(streamCount);
+      List<String> ids = new ArrayList<>(streamCount);
+      for (int i = 0; i < streamCount; i++) {
+        keys.add(cmdArgs.get(idx + i));
+        ids.add(cmdArgs.get(idx + streamCount + i));
+      }
+
+      long deadline =
+          (blockMs == null || blockMs == 0)
+              ? Long.MAX_VALUE
+              : System.currentTimeMillis() + blockMs;
+
+      List<StreamResult> results;
+      synchronized (streamLock) {
+        List<long[]> resolvedBounds = new ArrayList<>(streamCount);
+        for (int i = 0; i < streamCount; i++) {
+          String idStr = ids.get(i);
+          if (idStr.equals("$")) {
+            StreamData s = streamStore.get(keys.get(i));
+            if (s != null && s.lastMs != -1) {
+              resolvedBounds.add(new long[] {s.lastMs, s.lastSeq});
+            } else {
+              resolvedBounds.add(new long[] {-1L, -1L});
+            }
+          } else {
+            long ms = parseRangeIdMs(idStr, true);
+            long seq = parseRangeIdSeq(idStr, true);
+            resolvedBounds.add(new long[] {ms, seq});
+          }
+        }
+
+        while (true) {
+          results = collectXReadResults(keys, resolvedBounds);
+          if (!results.isEmpty() || blockMs == null) {
+            break;
+          }
+
+          long waitRemaining = deadline - System.currentTimeMillis();
+          if (blockMs > 0 && waitRemaining <= 0) {
+            break;
+          }
+
+          try {
+            if (blockMs == 0) {
+              streamLock.wait();
+            } else {
+              streamLock.wait(waitRemaining);
+            }
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            break;
+          }
+        }
+      }
+
+      if (results.isEmpty()) {
+        out.write("*-1\r\n".getBytes(StandardCharsets.UTF_8));
+      } else {
+        writeXReadResults(out, results);
+      }
+    } else {
+      writeError(out, "ERR unknown command '" + command + "'");
     }
   }
 
