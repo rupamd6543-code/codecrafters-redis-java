@@ -6,12 +6,15 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class Main {
   private static class Entry {
@@ -44,12 +47,66 @@ public class Main {
     long lastSeq = -1;
   }
 
+  private static class ReplicaInfo {
+    final OutputStream out;
+    volatile long ackOffset = 0;
+
+    ReplicaInfo(OutputStream out) {
+      this.out = out;
+    }
+  }
+
+  private static class CountingInputStream extends InputStream {
+    private final InputStream in;
+    private long bytesRead = 0;
+
+    CountingInputStream(InputStream in) {
+      this.in = in;
+    }
+
+    @Override
+    public int read() throws IOException {
+      int b = in.read();
+      if (b != -1) {
+        bytesRead++;
+      }
+      return b;
+    }
+
+    @Override
+    public int read(byte[] b, int off, int len) throws IOException {
+      int n = in.read(b, off, len);
+      if (n != -1) {
+        bytesRead += n;
+      }
+      return n;
+    }
+
+    long getBytesRead() {
+      return bytesRead;
+    }
+  }
+
   private static final Map<String, Entry> store = new ConcurrentHashMap<>();
   private static final Map<String, List<String>> listStore = new ConcurrentHashMap<>();
   private static final Map<String, StreamData> streamStore = new ConcurrentHashMap<>();
   private static final Map<String, Long> keyVersions = new ConcurrentHashMap<>();
   private static final Object listLock = new Object();
   private static final Object streamLock = new Object();
+
+  private static int port = 6379;
+  private static boolean isReplica = false;
+  private static String masterHost = null;
+  private static int masterPort = -1;
+  private static final String masterReplId = "8371b4fb1155b71f4a04d3e1bc3e18c4a990aeab";
+  private static final AtomicLong masterReplOffset = new AtomicLong(0);
+  private static final List<ReplicaInfo> replicas = new CopyOnWriteArrayList<>();
+  private static final Object ackLock = new Object();
+
+  private static final byte[] EMPTY_RDB =
+      Base64.getDecoder()
+          .decode(
+              "UkVESVMwMDEx+glyZWRpcy12ZXIFNy4yLjD6CnJlZGlzLWJpdHPAQPoFY3RpbWXCbQi8ZfoIdXNlZC1tZW3CsMQQAPoIYW9mLWJhc2XAAP/wbjv+wP9aog==");
 
   private static long getKeyVersion(String key) {
     return keyVersions.getOrDefault(key, 0L);
@@ -60,7 +117,27 @@ public class Main {
   }
 
   public static void main(String[] args) {
-    int port = 6379;
+    for (int i = 0; i < args.length; i++) {
+      if (args[i].equals("--port") && i + 1 < args.length) {
+        port = Integer.parseInt(args[++i]);
+      } else if (args[i].equals("--replicaof") && i + 1 < args.length) {
+        isReplica = true;
+        String arg = args[++i];
+        if (arg.contains(" ")) {
+          String[] parts = arg.trim().split("\\s+");
+          masterHost = parts[0];
+          masterPort = Integer.parseInt(parts[1]);
+        } else if (i + 1 < args.length) {
+          masterHost = arg;
+          masterPort = Integer.parseInt(args[++i]);
+        }
+      }
+    }
+
+    if (isReplica) {
+      new Thread(Main::connectToMaster).start();
+    }
+
     try (ServerSocket serverSocket = new ServerSocket(port)) {
       serverSocket.setReuseAddress(true);
 
@@ -73,7 +150,73 @@ public class Main {
     }
   }
 
+  private static void connectToMaster() {
+    try (Socket masterSocket = new Socket(masterHost, masterPort);
+        InputStream rawIn = masterSocket.getInputStream();
+        OutputStream masterOut = masterSocket.getOutputStream()) {
+
+      // 1/3: PING
+      writeStringArray(masterOut, List.of("PING"));
+      masterOut.flush();
+      readLine(rawIn);
+
+      // 2/3: REPLCONF listening-port <port> and REPLCONF capa psync2
+      writeStringArray(masterOut, List.of("REPLCONF", "listening-port", String.valueOf(port)));
+      masterOut.flush();
+      readLine(rawIn);
+
+      writeStringArray(masterOut, List.of("REPLCONF", "capa", "psync2"));
+      masterOut.flush();
+      readLine(rawIn);
+
+      // 3/3: PSYNC ? -1
+      writeStringArray(masterOut, List.of("PSYNC", "?", "-1"));
+      masterOut.flush();
+      readLine(rawIn); // +FULLRESYNC <REPL_ID> <OFFSET>
+
+      // Receive RDB file ($<len>\r\n<bytes>, no trailing \r\n)
+      String rdbHeader = readLine(rawIn);
+      if (rdbHeader != null && rdbHeader.startsWith("$")) {
+        int rdbLen = Integer.parseInt(rdbHeader.substring(1));
+        readExactBytes(rawIn, rdbLen);
+      }
+
+      CountingInputStream countingIn = new CountingInputStream(rawIn);
+      long replicaOffset = 0;
+      OutputStream sink = new ByteArrayOutputStream();
+
+      while (true) {
+        long before = countingIn.getBytesRead();
+        List<String> cmdArgs = readRespCommand(countingIn);
+        if (cmdArgs == null) {
+          break;
+        }
+        long cmdByteLength = countingIn.getBytesRead() - before;
+        if (cmdArgs.isEmpty()) {
+          continue;
+        }
+
+        String command = cmdArgs.get(0).toUpperCase();
+        if (command.equals("REPLCONF")
+            && cmdArgs.size() >= 2
+            && cmdArgs.get(1).equalsIgnoreCase("GETACK")) {
+          writeStringArray(
+              masterOut, List.of("REPLCONF", "ACK", String.valueOf(replicaOffset)));
+          masterOut.flush();
+        } else {
+          ((ByteArrayOutputStream) sink).reset();
+          executeCommand(cmdArgs, sink, false);
+        }
+
+        replicaOffset += cmdByteLength;
+      }
+    } catch (IOException e) {
+      System.out.println("Master connection error: " + e.getMessage());
+    }
+  }
+
   private static void handleClient(Socket clientSocket) {
+    ReplicaInfo thisReplica = null;
     try (clientSocket;
         InputStream in = clientSocket.getInputStream();
         OutputStream out = clientSocket.getOutputStream()) {
@@ -92,6 +235,93 @@ public class Main {
         }
 
         String command = cmdArgs.get(0).toUpperCase();
+
+        if (command.equals("REPLCONF")) {
+          if (cmdArgs.size() >= 3 && cmdArgs.get(1).equalsIgnoreCase("ACK")) {
+            if (thisReplica != null) {
+              thisReplica.ackOffset = Long.parseLong(cmdArgs.get(2));
+              synchronized (ackLock) {
+                ackLock.notifyAll();
+              }
+            }
+          } else {
+            writeSimpleString(out, "OK");
+            out.flush();
+          }
+          continue;
+        }
+
+        if (command.equals("PSYNC")) {
+          writeSimpleString(out, "FULLRESYNC " + masterReplId + " 0");
+          out.write(("$" + EMPTY_RDB.length + "\r\n").getBytes(StandardCharsets.UTF_8));
+          out.write(EMPTY_RDB);
+          out.flush();
+          thisReplica = new ReplicaInfo(out);
+          replicas.add(thisReplica);
+          continue;
+        }
+
+        if (command.equals("WAIT") && cmdArgs.size() >= 3) {
+          int numReplicas = Integer.parseInt(cmdArgs.get(1));
+          long timeoutMs = Long.parseLong(cmdArgs.get(2));
+          long targetOffset = masterReplOffset.get();
+
+          if (replicas.isEmpty()) {
+            out.write(":0\r\n".getBytes(StandardCharsets.UTF_8));
+            out.flush();
+            continue;
+          }
+
+          if (targetOffset == 0) {
+            out.write((":" + replicas.size() + "\r\n").getBytes(StandardCharsets.UTF_8));
+            out.flush();
+            continue;
+          }
+
+          int ackedCount = countAckedReplicas(targetOffset);
+          if (ackedCount < numReplicas) {
+            byte[] getAckBytes = encodeStringArray(List.of("REPLCONF", "GETACK", "*"));
+            for (ReplicaInfo r : replicas) {
+              try {
+                synchronized (r.out) {
+                  r.out.write(getAckBytes);
+                  r.out.flush();
+                }
+              } catch (IOException e) {
+                replicas.remove(r);
+              }
+            }
+
+            long deadline =
+                (timeoutMs == 0) ? Long.MAX_VALUE : System.currentTimeMillis() + timeoutMs;
+            synchronized (ackLock) {
+              while (true) {
+                ackedCount = countAckedReplicas(targetOffset);
+                if (ackedCount >= numReplicas) {
+                  break;
+                }
+                long remaining = deadline - System.currentTimeMillis();
+                if (timeoutMs > 0 && remaining <= 0) {
+                  break;
+                }
+                try {
+                  if (timeoutMs == 0) {
+                    ackLock.wait();
+                  } else {
+                    ackLock.wait(remaining);
+                  }
+                } catch (InterruptedException e) {
+                  Thread.currentThread().interrupt();
+                  break;
+                }
+              }
+            }
+          }
+
+          out.write((":" + ackedCount + "\r\n").getBytes(StandardCharsets.UTF_8));
+          out.flush();
+          continue;
+        }
 
         if (command.equals("WATCH")) {
           if (inTransaction) {
@@ -151,7 +381,7 @@ public class Main {
               out.write(("*" + commandsToRun.size() + "\r\n").getBytes(StandardCharsets.UTF_8));
               for (List<String> queuedCmd : commandsToRun) {
                 ByteArrayOutputStream cmdOut = new ByteArrayOutputStream();
-                executeCommand(queuedCmd, cmdOut);
+                executeCommand(queuedCmd, cmdOut, !isReplica);
                 out.write(cmdOut.toByteArray());
               }
             }
@@ -180,19 +410,62 @@ public class Main {
           continue;
         }
 
-        executeCommand(cmdArgs, out);
+        executeCommand(cmdArgs, out, !isReplica);
         out.flush();
       }
     } catch (IOException e) {
       System.out.println("IOException: " + e.getMessage());
+    } finally {
+      if (thisReplica != null) {
+        replicas.remove(thisReplica);
+      }
     }
   }
 
-  private static void executeCommand(List<String> cmdArgs, OutputStream out) throws IOException {
+  private static int countAckedReplicas(long targetOffset) {
+    int count = 0;
+    for (ReplicaInfo r : replicas) {
+      if (r.ackOffset >= targetOffset) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  private static void propagateToReplicas(List<String> cmdArgs) {
+    byte[] respBytes = encodeStringArray(cmdArgs);
+    masterReplOffset.addAndGet(respBytes.length);
+    for (ReplicaInfo r : replicas) {
+      try {
+        synchronized (r.out) {
+          r.out.write(respBytes);
+          r.out.flush();
+        }
+      } catch (IOException e) {
+        replicas.remove(r);
+      }
+    }
+  }
+
+  private static void executeCommand(List<String> cmdArgs, OutputStream out, boolean propagate)
+      throws IOException {
     String command = cmdArgs.get(0).toUpperCase();
 
     if (command.equals("PING")) {
       writeSimpleString(out, "PONG");
+
+    } else if (command.equals("INFO")) {
+      String role = isReplica ? "slave" : "master";
+      String info =
+          "role:"
+              + role
+              + "\r\n"
+              + "master_replid:"
+              + masterReplId
+              + "\r\n"
+              + "master_repl_offset:"
+              + masterReplOffset.get();
+      writeBulkString(out, info);
 
     } else if (command.equals("UNWATCH")) {
       writeSimpleString(out, "OK");
@@ -217,6 +490,9 @@ public class Main {
 
       store.put(key, new Entry(value, expiresAt));
       bumpKeyVersion(key);
+      if (propagate) {
+        propagateToReplicas(cmdArgs);
+      }
       writeSimpleString(out, "OK");
 
     } else if (command.equals("GET") && cmdArgs.size() >= 2) {
@@ -264,6 +540,9 @@ public class Main {
         writeError(out, errorHolder[0]);
       } else {
         bumpKeyVersion(key);
+        if (propagate) {
+          propagateToReplicas(cmdArgs);
+        }
         out.write((":" + newValHolder[0] + "\r\n").getBytes(StandardCharsets.UTF_8));
       }
 
@@ -311,6 +590,9 @@ public class Main {
         bumpKeyVersion(key);
         listLock.notifyAll();
       }
+      if (propagate) {
+        propagateToReplicas(cmdArgs);
+      }
       out.write((":" + newSize + "\r\n").getBytes(StandardCharsets.UTF_8));
 
     } else if (command.equals("LPUSH") && cmdArgs.size() >= 3) {
@@ -325,6 +607,9 @@ public class Main {
         newSize = list.size();
         bumpKeyVersion(key);
         listLock.notifyAll();
+      }
+      if (propagate) {
+        propagateToReplicas(cmdArgs);
       }
       out.write((":" + newSize + "\r\n").getBytes(StandardCharsets.UTF_8));
 
@@ -365,6 +650,7 @@ public class Main {
       String key = cmdArgs.get(1);
       boolean hasCount = cmdArgs.size() >= 3;
       int count = hasCount ? Integer.parseInt(cmdArgs.get(2)) : 1;
+      boolean modified = false;
 
       synchronized (listLock) {
         List<String> list = listStore.get(key);
@@ -373,6 +659,7 @@ public class Main {
         } else if (!hasCount) {
           String removed = list.remove(0);
           bumpKeyVersion(key);
+          modified = true;
           writeBulkString(out, removed);
         } else {
           int actualCount = Math.min(count, list.size());
@@ -382,9 +669,13 @@ public class Main {
           }
           if (actualCount > 0) {
             bumpKeyVersion(key);
+            modified = true;
           }
           writeStringArray(out, removedItems);
         }
+      }
+      if (modified && propagate) {
+        propagateToReplicas(cmdArgs);
       }
 
     } else if (command.equals("BLPOP") && cmdArgs.size() >= 3) {
@@ -431,6 +722,9 @@ public class Main {
       }
 
       if (foundKey != null && poppedValue != null) {
+        if (propagate) {
+          propagateToReplicas(List.of("LPOP", foundKey));
+        }
         writeStringArray(out, List.of(foundKey, poppedValue));
       } else {
         out.write("*-1\r\n".getBytes(StandardCharsets.UTF_8));
@@ -509,6 +803,11 @@ public class Main {
       if (errorMsg != null) {
         writeError(out, errorMsg);
       } else {
+        if (propagate) {
+          List<String> propagatedArgs = new ArrayList<>(cmdArgs);
+          propagatedArgs.set(2, createdId);
+          propagateToReplicas(propagatedArgs);
+        }
         writeBulkString(out, createdId);
       }
 
@@ -558,7 +857,9 @@ public class Main {
 
       int remainingArgs = cmdArgs.size() - idx;
       if (remainingArgs < 2 || remainingArgs % 2 != 0) {
-        writeError(out, "ERR Unbalanced XREAD list of streams: for each stream key an ID or '$' must be specified.");
+        writeError(
+            out,
+            "ERR Unbalanced XREAD list of streams: for each stream key an ID or '$' must be specified.");
         return;
       }
 
@@ -764,6 +1065,15 @@ public class Main {
       total += n;
     }
     return data;
+  }
+
+  private static byte[] encodeStringArray(List<String> items) {
+    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+    try {
+      writeStringArray(baos, items);
+    } catch (IOException ignored) {
+    }
+    return baos.toByteArray();
   }
 
   private static void writeSimpleString(OutputStream out, String val) throws IOException {
