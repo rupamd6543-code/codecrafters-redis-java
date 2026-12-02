@@ -7,6 +7,7 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -46,8 +47,17 @@ public class Main {
   private static final Map<String, Entry> store = new ConcurrentHashMap<>();
   private static final Map<String, List<String>> listStore = new ConcurrentHashMap<>();
   private static final Map<String, StreamData> streamStore = new ConcurrentHashMap<>();
+  private static final Map<String, Long> keyVersions = new ConcurrentHashMap<>();
   private static final Object listLock = new Object();
   private static final Object streamLock = new Object();
+
+  private static long getKeyVersion(String key) {
+    return keyVersions.getOrDefault(key, 0L);
+  }
+
+  private static void bumpKeyVersion(String key) {
+    keyVersions.merge(key, 1L, Long::sum);
+  }
 
   public static void main(String[] args) {
     int port = 6379;
@@ -70,6 +80,7 @@ public class Main {
 
       boolean inTransaction = false;
       List<List<String>> txQueue = new ArrayList<>();
+      Map<String, Long> watchedKeys = new HashMap<>();
 
       while (true) {
         List<String> cmdArgs = readRespCommand(in);
@@ -81,6 +92,29 @@ public class Main {
         }
 
         String command = cmdArgs.get(0).toUpperCase();
+
+        if (command.equals("WATCH")) {
+          if (inTransaction) {
+            writeError(out, "ERR WATCH inside MULTI is not allowed");
+          } else if (cmdArgs.size() < 2) {
+            writeError(out, "ERR wrong number of arguments for 'watch' command");
+          } else {
+            for (int i = 1; i < cmdArgs.size(); i++) {
+              String key = cmdArgs.get(i);
+              watchedKeys.putIfAbsent(key, getKeyVersion(key));
+            }
+            writeSimpleString(out, "OK");
+          }
+          out.flush();
+          continue;
+        }
+
+        if (command.equals("UNWATCH") && !inTransaction) {
+          watchedKeys.clear();
+          writeSimpleString(out, "OK");
+          out.flush();
+          continue;
+        }
 
         if (command.equals("MULTI")) {
           if (inTransaction) {
@@ -102,11 +136,24 @@ public class Main {
             List<List<String>> commandsToRun = new ArrayList<>(txQueue);
             txQueue.clear();
 
-            out.write(("*" + commandsToRun.size() + "\r\n").getBytes(StandardCharsets.UTF_8));
-            for (List<String> queuedCmd : commandsToRun) {
-              ByteArrayOutputStream cmdOut = new ByteArrayOutputStream();
-              executeCommand(queuedCmd, cmdOut);
-              out.write(cmdOut.toByteArray());
+            boolean dirty = false;
+            for (Map.Entry<String, Long> watched : watchedKeys.entrySet()) {
+              if (getKeyVersion(watched.getKey()) != watched.getValue()) {
+                dirty = true;
+                break;
+              }
+            }
+            watchedKeys.clear();
+
+            if (dirty) {
+              out.write("*-1\r\n".getBytes(StandardCharsets.UTF_8));
+            } else {
+              out.write(("*" + commandsToRun.size() + "\r\n").getBytes(StandardCharsets.UTF_8));
+              for (List<String> queuedCmd : commandsToRun) {
+                ByteArrayOutputStream cmdOut = new ByteArrayOutputStream();
+                executeCommand(queuedCmd, cmdOut);
+                out.write(cmdOut.toByteArray());
+              }
             }
           }
           out.flush();
@@ -119,6 +166,7 @@ public class Main {
           } else {
             inTransaction = false;
             txQueue.clear();
+            watchedKeys.clear();
             writeSimpleString(out, "OK");
           }
           out.flush();
@@ -146,6 +194,9 @@ public class Main {
     if (command.equals("PING")) {
       writeSimpleString(out, "PONG");
 
+    } else if (command.equals("UNWATCH")) {
+      writeSimpleString(out, "OK");
+
     } else if (command.equals("ECHO") && cmdArgs.size() >= 2) {
       writeBulkString(out, cmdArgs.get(1));
 
@@ -165,6 +216,7 @@ public class Main {
       }
 
       store.put(key, new Entry(value, expiresAt));
+      bumpKeyVersion(key);
       writeSimpleString(out, "OK");
 
     } else if (command.equals("GET") && cmdArgs.size() >= 2) {
@@ -173,7 +225,9 @@ public class Main {
 
       if (entry != null) {
         if (entry.expiresAt != -1 && System.currentTimeMillis() > entry.expiresAt) {
-          store.remove(key);
+          if (store.remove(key, entry)) {
+            bumpKeyVersion(key);
+          }
           out.write("$-1\r\n".getBytes(StandardCharsets.UTF_8));
         } else {
           writeBulkString(out, entry.value);
@@ -209,6 +263,7 @@ public class Main {
       if (errorHolder[0] != null) {
         writeError(out, errorHolder[0]);
       } else {
+        bumpKeyVersion(key);
         out.write((":" + newValHolder[0] + "\r\n").getBytes(StandardCharsets.UTF_8));
       }
 
@@ -218,7 +273,9 @@ public class Main {
 
       if (entry != null) {
         if (entry.expiresAt != -1 && System.currentTimeMillis() > entry.expiresAt) {
-          store.remove(key);
+          if (store.remove(key, entry)) {
+            bumpKeyVersion(key);
+          }
           writeSimpleString(out, "none");
         } else {
           writeSimpleString(out, "string");
@@ -251,6 +308,7 @@ public class Main {
           list.add(cmdArgs.get(i));
         }
         newSize = list.size();
+        bumpKeyVersion(key);
         listLock.notifyAll();
       }
       out.write((":" + newSize + "\r\n").getBytes(StandardCharsets.UTF_8));
@@ -265,6 +323,7 @@ public class Main {
           list.add(0, cmdArgs.get(i));
         }
         newSize = list.size();
+        bumpKeyVersion(key);
         listLock.notifyAll();
       }
       out.write((":" + newSize + "\r\n").getBytes(StandardCharsets.UTF_8));
@@ -313,12 +372,16 @@ public class Main {
           out.write((hasCount ? "*0\r\n" : "$-1\r\n").getBytes(StandardCharsets.UTF_8));
         } else if (!hasCount) {
           String removed = list.remove(0);
+          bumpKeyVersion(key);
           writeBulkString(out, removed);
         } else {
           int actualCount = Math.min(count, list.size());
           List<String> removedItems = new ArrayList<>(actualCount);
           for (int i = 0; i < actualCount; i++) {
             removedItems.add(list.remove(0));
+          }
+          if (actualCount > 0) {
+            bumpKeyVersion(key);
           }
           writeStringArray(out, removedItems);
         }
@@ -340,6 +403,7 @@ public class Main {
             if (list != null && !list.isEmpty()) {
               foundKey = k;
               poppedValue = list.remove(0);
+              bumpKeyVersion(k);
               break;
             }
           }
@@ -437,6 +501,7 @@ public class Main {
           stream.lastMs = ms;
           stream.lastSeq = seq;
           createdId = newEntry.id;
+          bumpKeyVersion(key);
           streamLock.notifyAll();
         }
       }
