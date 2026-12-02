@@ -102,6 +102,28 @@ public class Main {
               outputStream.write("$-1\r\n".getBytes());
             }
 
+          } else if (command.equals("TYPE") && parts.length >= 5) {
+            String key = parts[keyIdx];
+            Entry entry = store.get(key);
+
+            if (entry != null) {
+              if (entry.expiresAt != -1 && System.currentTimeMillis() > entry.expiresAt) {
+                store.remove(key);
+                outputStream.write("+none\r\n".getBytes());
+              } else {
+                outputStream.write("+string\r\n".getBytes());
+              }
+            } else {
+              synchronized (listLock) {
+                List<String> list = listStore.get(key);
+                if (list != null && !list.isEmpty()) {
+                  outputStream.write("+list\r\n".getBytes());
+                } else {
+                  outputStream.write("+none\r\n".getBytes());
+                }
+              }
+            }
+
           } else if (command.equals("RPUSH") && parts.length >= 7) {
             String key = parts[keyIdx];
             int newSize;
@@ -258,15 +280,15 @@ public class Main {
                       + "\r\n";
               outputStream.write(response.getBytes());
             } else {
-              //Null array on timeout (RESP2)
-outputStream.write("*-1\r\n".getBytes());
-}
-}
-outputStream.flush();
-}
-}
-} catch (IOException e) {
-System.out.println("IOException: " + e.getMessage());
-}
-}
+              // Null array on timeout (RESP2)
+              outputStream.write("*-1\r\n".getBytes());
+            }
+          }
+          outputStream.flush();
+        }
+      }
+    } catch (IOException e) {
+      System.out.println("IOException: " + e.getMessage());
+    }
+  }
 }
