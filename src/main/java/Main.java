@@ -1,3 +1,4 @@
+import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -5,6 +6,9 @@ import java.io.OutputStream;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
@@ -95,6 +99,8 @@ public class Main {
   private static final Object streamLock = new Object();
 
   private static int port = 6379;
+  private static String rdbDir = "";
+  private static String rdbFilename = "";
   private static boolean isReplica = false;
   private static String masterHost = null;
   private static int masterPort = -1;
@@ -120,6 +126,10 @@ public class Main {
     for (int i = 0; i < args.length; i++) {
       if (args[i].equals("--port") && i + 1 < args.length) {
         port = Integer.parseInt(args[++i]);
+      } else if (args[i].equals("--dir") && i + 1 < args.length) {
+        rdbDir = args[++i];
+      } else if (args[i].equals("--dbfilename") && i + 1 < args.length) {
+        rdbFilename = args[++i];
       } else if (args[i].equals("--replicaof") && i + 1 < args.length) {
         isReplica = true;
         String arg = args[++i];
@@ -133,6 +143,8 @@ public class Main {
         }
       }
     }
+
+    loadRdbFile();
 
     if (isReplica) {
       new Thread(Main::connectToMaster).start();
@@ -150,17 +162,145 @@ public class Main {
     }
   }
 
+  private static void loadRdbFile() {
+    if (rdbDir.isEmpty() || rdbFilename.isEmpty()) {
+      return;
+    }
+    Path path = Paths.get(rdbDir, rdbFilename);
+    if (!Files.exists(path)) {
+      return;
+    }
+
+    try (InputStream in = new BufferedInputStream(Files.newInputStream(path))) {
+      byte[] header = readExactBytes(in, 9);
+      if (header == null || !new String(header, 0, 5, StandardCharsets.UTF_8).equals("REDIS")) {
+        return;
+      }
+
+      long pendingExpiryMs = -1;
+      while (true) {
+        int opcode = in.read();
+        if (opcode == -1 || opcode == 0xFF) {
+          break;
+        }
+        if (opcode == 0xFA) { // AUX metadata
+          readRdbString(in);
+          readRdbString(in);
+        } else if (opcode == 0xFE) { // SELECTDB
+          readRdbLength(in);
+        } else if (opcode == 0xFB) { // RESIZEDB
+          readRdbLength(in);
+          readRdbLength(in);
+        } else if (opcode == 0xFD) { // EXPIRETIME (seconds, 4-byte LE)
+          long sec = readUInt32LE(in);
+          pendingExpiryMs = sec * 1000L;
+        } else if (opcode == 0xFC) { // EXPIRETIMEMS (ms, 8-byte LE)
+          pendingExpiryMs = readInt64LE(in);
+        } else if (opcode == 0x00) { // String value type
+          String key = readRdbString(in);
+          String value = readRdbString(in);
+          if (pendingExpiryMs == -1 || System.currentTimeMillis() <= pendingExpiryMs) {
+            store.put(key, new Entry(value, pendingExpiryMs));
+          }
+          pendingExpiryMs = -1;
+        } else {
+          break;
+        }
+      }
+    } catch (IOException e) {
+      System.out.println("Failed to load RDB file: " + e.getMessage());
+    }
+  }
+
+  private static long[] readRdbLength(InputStream in) throws IOException {
+    int first = in.read();
+    if (first == -1) {
+      throw new IOException("Unexpected EOF reading RDB length");
+    }
+    int type = (first & 0xC0) >> 6;
+    if (type == 0) {
+      return new long[] {0, first & 0x3F};
+    } else if (type == 1) {
+      int second = in.read();
+      if (second == -1) throw new IOException("Unexpected EOF");
+      return new long[] {0, ((first & 0x3F) << 8) | second};
+    } else if (type == 2) {
+      if ((first & 0x3F) == 0) {
+        long val =
+            ((long) (in.read() & 0xFF) << 24)
+                | ((long) (in.read() & 0xFF) << 16)
+                | ((long) (in.read() & 0xFF) << 8)
+                | ((long) (in.read() & 0xFF));
+        return new long[] {0, val};
+      } else {
+        long val = 0;
+        for (int i = 0; i < 8; i++) {
+          val = (val << 8) | (in.read() & 0xFFL);
+        }
+        return new long[] {0, val};
+      }
+    } else {
+      return new long[] {1, first & 0x3F};
+    }
+  }
+
+  private static String readRdbString(InputStream in) throws IOException {
+    long[] lenInfo = readRdbLength(in);
+    if (lenInfo[0] == 0) {
+      int len = (int) lenInfo[1];
+      byte[] bytes = readExactBytes(in, len);
+      if (bytes == null) {
+        throw new IOException("Unexpected EOF reading RDB string");
+      }
+      return new String(bytes, StandardCharsets.UTF_8);
+    } else {
+      int encType = (int) lenInfo[1];
+      if (encType == 0) {
+        byte val = (byte) in.read();
+        return String.valueOf(val);
+      } else if (encType == 1) {
+        int b0 = in.read() & 0xFF;
+        int b1 = in.read() & 0xFF;
+        short val = (short) (b0 | (b1 << 8));
+        return String.valueOf(val);
+      } else if (encType == 2) {
+        int b0 = in.read() & 0xFF;
+        int b1 = in.read() & 0xFF;
+        int b2 = in.read() & 0xFF;
+        int b3 = in.read() & 0xFF;
+        int val = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        return String.valueOf(val);
+      } else {
+        throw new IOException("Unsupported RDB special string encoding: " + encType);
+      }
+    }
+  }
+
+  private static long readUInt32LE(InputStream in) throws IOException {
+    long b0 = in.read() & 0xFFL;
+    long b1 = in.read() & 0xFFL;
+    long b2 = in.read() & 0xFFL;
+    long b3 = in.read() & 0xFFL;
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+  }
+
+  private static long readInt64LE(InputStream in) throws IOException {
+    long val = 0;
+    for (int i = 0; i < 8; i++) {
+      val |= ((long) (in.read() & 0xFF)) << (8 * i);
+    }
+    return val;
+  }
+
   private static void connectToMaster() {
     try (Socket masterSocket = new Socket(masterHost, masterPort);
         InputStream rawIn = masterSocket.getInputStream();
         OutputStream masterOut = masterSocket.getOutputStream()) {
 
-      // 1/3: PING
       writeStringArray(masterOut, List.of("PING"));
       masterOut.flush();
       readLine(rawIn);
 
-      // 2/3: REPLCONF listening-port <port> and REPLCONF capa psync2
       writeStringArray(masterOut, List.of("REPLCONF", "listening-port", String.valueOf(port)));
       masterOut.flush();
       readLine(rawIn);
@@ -169,12 +309,10 @@ public class Main {
       masterOut.flush();
       readLine(rawIn);
 
-      // 3/3: PSYNC ? -1
       writeStringArray(masterOut, List.of("PSYNC", "?", "-1"));
       masterOut.flush();
-      readLine(rawIn); // +FULLRESYNC <REPL_ID> <OFFSET>
+      readLine(rawIn);
 
-      // Receive RDB file ($<len>\r\n<bytes>, no trailing \r\n)
       String rdbHeader = readLine(rawIn);
       if (rdbHeader != null && rdbHeader.startsWith("$")) {
         int rdbLen = Integer.parseInt(rdbHeader.substring(1));
@@ -466,6 +604,34 @@ public class Main {
               + "master_repl_offset:"
               + masterReplOffset.get();
       writeBulkString(out, info);
+
+    } else if (command.equals("CONFIG")
+        && cmdArgs.size() >= 3
+        && cmdArgs.get(1).equalsIgnoreCase("GET")) {
+      String param = cmdArgs.get(2).toLowerCase();
+      if (param.equals("dir")) {
+        writeStringArray(out, List.of("dir", rdbDir));
+      } else if (param.equals("dbfilename")) {
+        writeStringArray(out, List.of("dbfilename", rdbFilename));
+      } else {
+        writeStringArray(out, Collections.emptyList());
+      }
+
+    } else if (command.equals("KEYS") && cmdArgs.size() >= 2) {
+      String pattern = cmdArgs.get(1);
+      long now = System.currentTimeMillis();
+      List<String> matchingKeys = new ArrayList<>();
+      for (Map.Entry<String, Entry> e : store.entrySet()) {
+        Entry entry = e.getValue();
+        if (entry.expiresAt != -1 && now > entry.expiresAt) {
+          store.remove(e.getKey(), entry);
+          continue;
+        }
+        if (pattern.equals("*") || matchesGlob(pattern, e.getKey())) {
+          matchingKeys.add(e.getKey());
+        }
+      }
+      writeStringArray(out, matchingKeys);
 
     } else if (command.equals("UNWATCH")) {
       writeSimpleString(out, "OK");
@@ -927,6 +1093,24 @@ public class Main {
     } else {
       writeError(out, "ERR unknown command '" + command + "'");
     }
+  }
+
+  private static boolean matchesGlob(String pattern, String text) {
+    StringBuilder regex = new StringBuilder("^");
+    for (int i = 0; i < pattern.length(); i++) {
+      char c = pattern.charAt(i);
+      if (c == '*') {
+        regex.append(".*");
+      } else if (c == '?') {
+        regex.append('.');
+      } else if ("\\[]{}()+.^$|".indexOf(c) != -1) {
+        regex.append('\\').append(c);
+      } else {
+        regex.append(c);
+      }
+    }
+    regex.append('$');
+    return text.matches(regex.toString());
   }
 
   private static class StreamResult {
