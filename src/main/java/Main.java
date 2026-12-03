@@ -100,8 +100,8 @@ public class Main {
   private static final Object streamLock = new Object();
 
   private static int port = 6379;
-  private static String rdbDir = "";
-  private static String rdbFilename = "";
+  private static String rdbDir = System.getProperty("user.dir");
+  private static String rdbFilename = "dump.rdb";
 
   private static String appendOnly = "no";
   private static String appendDirname = "appendonlydir";
