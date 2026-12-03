@@ -1,5 +1,6 @@
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -101,6 +102,14 @@ public class Main {
   private static int port = 6379;
   private static String rdbDir = "";
   private static String rdbFilename = "";
+
+  private static String appendOnly = "no";
+  private static String appendDirname = "appendonlydir";
+  private static String appendFilename = "appendonly.aof";
+  private static String appendFsync = "everysec";
+  private static OutputStream aofOut = null;
+  private static final Object aofLock = new Object();
+
   private static boolean isReplica = false;
   private static String masterHost = null;
   private static int masterPort = -1;
@@ -130,6 +139,14 @@ public class Main {
         rdbDir = args[++i];
       } else if (args[i].equals("--dbfilename") && i + 1 < args.length) {
         rdbFilename = args[++i];
+      } else if (args[i].equals("--appendonly") && i + 1 < args.length) {
+        appendOnly = args[++i];
+      } else if (args[i].equals("--appenddirname") && i + 1 < args.length) {
+        appendDirname = args[++i];
+      } else if (args[i].equals("--appendfilename") && i + 1 < args.length) {
+        appendFilename = args[++i];
+      } else if (args[i].equals("--appendfsync") && i + 1 < args.length) {
+        appendFsync = args[++i];
       } else if (args[i].equals("--replicaof") && i + 1 < args.length) {
         isReplica = true;
         String arg = args[++i];
@@ -145,6 +162,7 @@ public class Main {
     }
 
     loadRdbFile();
+    initAof();
 
     if (isReplica) {
       new Thread(Main::connectToMaster).start();
@@ -159,6 +177,95 @@ public class Main {
       }
     } catch (IOException e) {
       System.out.println("IOException: " + e.getMessage());
+    }
+  }
+
+  private static void initAof() {
+    if (!appendOnly.equalsIgnoreCase("yes")) {
+      return;
+    }
+
+    try {
+      Path aofDir =
+          rdbDir.isEmpty() ? Paths.get(appendDirname) : Paths.get(rdbDir, appendDirname);
+      Files.createDirectories(aofDir);
+
+      Path manifestPath = aofDir.resolve(appendFilename + ".manifest");
+      String activeIncrFilename = appendFilename + ".1.incr.aof";
+
+      if (Files.exists(manifestPath)) {
+        List<String> lines = Files.readAllLines(manifestPath, StandardCharsets.UTF_8);
+        ByteArrayOutputStream sink = new ByteArrayOutputStream();
+        for (String line : lines) {
+          String trimmed = line.trim();
+          if (trimmed.isEmpty()) {
+            continue;
+          }
+          String[] parts = trimmed.split("\\s+");
+          // Format: file <filename> seq <seq> type <type>
+          if (parts.length >= 6 && parts[0].equals("file")) {
+            String fileName = parts[1];
+            String fileType = parts[5];
+            if (fileType.equals("i") || fileType.equals("b")) {
+              Path partPath = aofDir.resolve(fileName);
+              if (Files.exists(partPath)) {
+                replayAofFile(partPath, sink);
+              }
+              if (fileType.equals("i")) {
+                activeIncrFilename = fileName;
+              }
+            }
+          }
+        }
+      } else {
+        Path incrPath = aofDir.resolve(activeIncrFilename);
+        if (!Files.exists(incrPath)) {
+          Files.createFile(incrPath);
+        }
+        String manifestContent = "file " + activeIncrFilename + " seq 1 type i\n";
+        Files.writeString(manifestPath, manifestContent, StandardCharsets.UTF_8);
+      }
+
+      Path activeIncrPath = aofDir.resolve(activeIncrFilename);
+      if (!Files.exists(activeIncrPath)) {
+        Files.createFile(activeIncrPath);
+      }
+      aofOut = new FileOutputStream(activeIncrPath.toFile(), true);
+    } catch (IOException e) {
+      System.out.println("Failed to initialize AOF: " + e.getMessage());
+    }
+  }
+
+  private static void replayAofFile(Path path, ByteArrayOutputStream sink) {
+    try (InputStream in = new BufferedInputStream(Files.newInputStream(path))) {
+      while (true) {
+        List<String> cmdArgs = readRespCommand(in);
+        if (cmdArgs == null) {
+          break;
+        }
+        if (cmdArgs.isEmpty()) {
+          continue;
+        }
+        sink.reset();
+        executeCommand(cmdArgs, sink, false, false);
+      }
+    } catch (IOException e) {
+      System.out.println("Failed to replay AOF file " + path + ": " + e.getMessage());
+    }
+  }
+
+  private static void appendToAof(List<String> cmdArgs) {
+    if (aofOut == null) {
+      return;
+    }
+    byte[] respBytes = encodeStringArray(cmdArgs);
+    synchronized (aofLock) {
+      try {
+        aofOut.write(respBytes);
+        aofOut.flush();
+      } catch (IOException e) {
+        System.out.println("Failed to write to AOF: " + e.getMessage());
+      }
     }
   }
 
@@ -183,20 +290,20 @@ public class Main {
         if (opcode == -1 || opcode == 0xFF) {
           break;
         }
-        if (opcode == 0xFA) { // AUX metadata
+        if (opcode == 0xFA) {
           readRdbString(in);
           readRdbString(in);
-        } else if (opcode == 0xFE) { // SELECTDB
+        } else if (opcode == 0xFE) {
           readRdbLength(in);
-        } else if (opcode == 0xFB) { // RESIZEDB
+        } else if (opcode == 0xFB) {
           readRdbLength(in);
           readRdbLength(in);
-        } else if (opcode == 0xFD) { // EXPIRETIME (seconds, 4-byte LE)
+        } else if (opcode == 0xFD) {
           long sec = readUInt32LE(in);
           pendingExpiryMs = sec * 1000L;
-        } else if (opcode == 0xFC) { // EXPIRETIMEMS (ms, 8-byte LE)
+        } else if (opcode == 0xFC) {
           pendingExpiryMs = readInt64LE(in);
-        } else if (opcode == 0x00) { // String value type
+        } else if (opcode == 0x00) {
           String key = readRdbString(in);
           String value = readRdbString(in);
           if (pendingExpiryMs == -1 || System.currentTimeMillis() <= pendingExpiryMs) {
@@ -343,7 +450,7 @@ public class Main {
           masterOut.flush();
         } else {
           ((ByteArrayOutputStream) sink).reset();
-          executeCommand(cmdArgs, sink, false);
+          executeCommand(cmdArgs, sink, false, true);
         }
 
         replicaOffset += cmdByteLength;
@@ -519,7 +626,7 @@ public class Main {
               out.write(("*" + commandsToRun.size() + "\r\n").getBytes(StandardCharsets.UTF_8));
               for (List<String> queuedCmd : commandsToRun) {
                 ByteArrayOutputStream cmdOut = new ByteArrayOutputStream();
-                executeCommand(queuedCmd, cmdOut, !isReplica);
+                executeCommand(queuedCmd, cmdOut, !isReplica, true);
                 out.write(cmdOut.toByteArray());
               }
             }
@@ -548,7 +655,7 @@ public class Main {
           continue;
         }
 
-        executeCommand(cmdArgs, out, !isReplica);
+        executeCommand(cmdArgs, out, !isReplica, true);
         out.flush();
       }
     } catch (IOException e) {
@@ -585,7 +692,8 @@ public class Main {
     }
   }
 
-  private static void executeCommand(List<String> cmdArgs, OutputStream out, boolean propagate)
+  private static void executeCommand(
+      List<String> cmdArgs, OutputStream out, boolean propagate, boolean logAof)
       throws IOException {
     String command = cmdArgs.get(0).toUpperCase();
 
@@ -613,6 +721,14 @@ public class Main {
         writeStringArray(out, List.of("dir", rdbDir));
       } else if (param.equals("dbfilename")) {
         writeStringArray(out, List.of("dbfilename", rdbFilename));
+      } else if (param.equals("appendonly")) {
+        writeStringArray(out, List.of("appendonly", appendOnly));
+      } else if (param.equals("appenddirname")) {
+        writeStringArray(out, List.of("appenddirname", appendDirname));
+      } else if (param.equals("appendfilename")) {
+        writeStringArray(out, List.of("appendfilename", appendFilename));
+      } else if (param.equals("appendfsync")) {
+        writeStringArray(out, List.of("appendfsync", appendFsync));
       } else {
         writeStringArray(out, Collections.emptyList());
       }
@@ -658,6 +774,9 @@ public class Main {
       bumpKeyVersion(key);
       if (propagate) {
         propagateToReplicas(cmdArgs);
+      }
+      if (logAof) {
+        appendToAof(cmdArgs);
       }
       writeSimpleString(out, "OK");
 
@@ -709,6 +828,9 @@ public class Main {
         if (propagate) {
           propagateToReplicas(cmdArgs);
         }
+        if (logAof) {
+          appendToAof(cmdArgs);
+        }
         out.write((":" + newValHolder[0] + "\r\n").getBytes(StandardCharsets.UTF_8));
       }
 
@@ -759,6 +881,9 @@ public class Main {
       if (propagate) {
         propagateToReplicas(cmdArgs);
       }
+      if (logAof) {
+        appendToAof(cmdArgs);
+      }
       out.write((":" + newSize + "\r\n").getBytes(StandardCharsets.UTF_8));
 
     } else if (command.equals("LPUSH") && cmdArgs.size() >= 3) {
@@ -776,6 +901,9 @@ public class Main {
       }
       if (propagate) {
         propagateToReplicas(cmdArgs);
+      }
+      if (logAof) {
+        appendToAof(cmdArgs);
       }
       out.write((":" + newSize + "\r\n").getBytes(StandardCharsets.UTF_8));
 
@@ -843,6 +971,9 @@ public class Main {
       if (modified && propagate) {
         propagateToReplicas(cmdArgs);
       }
+      if (modified && logAof) {
+        appendToAof(cmdArgs);
+      }
 
     } else if (command.equals("BLPOP") && cmdArgs.size() >= 3) {
       double timeoutSec = Double.parseDouble(cmdArgs.get(cmdArgs.size() - 1));
@@ -890,6 +1021,9 @@ public class Main {
       if (foundKey != null && poppedValue != null) {
         if (propagate) {
           propagateToReplicas(List.of("LPOP", foundKey));
+        }
+        if (logAof) {
+          appendToAof(List.of("LPOP", foundKey));
         }
         writeStringArray(out, List.of(foundKey, poppedValue));
       } else {
@@ -969,10 +1103,13 @@ public class Main {
       if (errorMsg != null) {
         writeError(out, errorMsg);
       } else {
+        List<String> resolvedArgs = new ArrayList<>(cmdArgs);
+        resolvedArgs.set(2, createdId);
         if (propagate) {
-          List<String> propagatedArgs = new ArrayList<>(cmdArgs);
-          propagatedArgs.set(2, createdId);
-          propagateToReplicas(propagatedArgs);
+          propagateToReplicas(resolvedArgs);
+        }
+        if (logAof) {
+          appendToAof(resolvedArgs);
         }
         writeBulkString(out, createdId);
       }
