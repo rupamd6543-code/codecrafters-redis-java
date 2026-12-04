@@ -15,10 +15,13 @@ import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.atomic.AtomicLong;
 
 public class Main {
@@ -96,6 +99,7 @@ public class Main {
   private static final Map<String, List<String>> listStore = new ConcurrentHashMap<>();
   private static final Map<String, StreamData> streamStore = new ConcurrentHashMap<>();
   private static final Map<String, Long> keyVersions = new ConcurrentHashMap<>();
+  private static final Map<String, Set<OutputStream>> pubsubChannels = new ConcurrentHashMap<>();
   private static final Object listLock = new Object();
   private static final Object streamLock = new Object();
 
@@ -202,7 +206,6 @@ public class Main {
             continue;
           }
           String[] parts = trimmed.split("\\s+");
-          // Format: file <filename> seq <seq> type <type>
           if (parts.length >= 6 && parts[0].equals("file")) {
             String fileName = parts[1];
             String fileType = parts[5];
@@ -462,9 +465,13 @@ public class Main {
 
   private static void handleClient(Socket clientSocket) {
     ReplicaInfo thisReplica = null;
+    Set<String> subscribedChannels = new LinkedHashSet<>();
+    OutputStream clientOutRef = null;
+
     try (clientSocket;
         InputStream in = clientSocket.getInputStream();
         OutputStream out = clientSocket.getOutputStream()) {
+      clientOutRef = out;
 
       boolean inTransaction = false;
       List<List<String>> txQueue = new ArrayList<>();
@@ -480,6 +487,88 @@ public class Main {
         }
 
         String command = cmdArgs.get(0).toUpperCase();
+
+        if (command.equals("SUBSCRIBE")) {
+          synchronized (out) {
+            for (int i = 1; i < cmdArgs.size(); i++) {
+              String ch = cmdArgs.get(i);
+              subscribedChannels.add(ch);
+              pubsubChannels.computeIfAbsent(ch, k -> new CopyOnWriteArraySet<>()).add(out);
+              out.write("*3\r\n".getBytes(StandardCharsets.UTF_8));
+              writeBulkString(out, "subscribe");
+              writeBulkString(out, ch);
+              out.write((":" + subscribedChannels.size() + "\r\n").getBytes(StandardCharsets.UTF_8));
+            }
+            out.flush();
+          }
+          continue;
+        }
+
+        if (command.equals("UNSUBSCRIBE")) {
+          synchronized (out) {
+            if (cmdArgs.size() == 1) {
+              if (subscribedChannels.isEmpty()) {
+                out.write("*3\r\n".getBytes(StandardCharsets.UTF_8));
+                writeBulkString(out, "unsubscribe");
+                out.write("$-1\r\n".getBytes(StandardCharsets.UTF_8));
+                out.write(":0\r\n".getBytes(StandardCharsets.UTF_8));
+              } else {
+                List<String> channelsToRemove = new ArrayList<>(subscribedChannels);
+                for (String ch : channelsToRemove) {
+                  subscribedChannels.remove(ch);
+                  Set<OutputStream> subs = pubsubChannels.get(ch);
+                  if (subs != null) {
+                    subs.remove(out);
+                  }
+                  out.write("*3\r\n".getBytes(StandardCharsets.UTF_8));
+                  writeBulkString(out, "unsubscribe");
+                  writeBulkString(out, ch);
+                  out.write(
+                      (":" + subscribedChannels.size() + "\r\n").getBytes(StandardCharsets.UTF_8));
+                }
+              }
+            } else {
+              for (int i = 1; i < cmdArgs.size(); i++) {
+                String ch = cmdArgs.get(i);
+                subscribedChannels.remove(ch);
+                Set<OutputStream> subs = pubsubChannels.get(ch);
+                if (subs != null) {
+                  subs.remove(out);
+                }
+                out.write("*3\r\n".getBytes(StandardCharsets.UTF_8));
+                writeBulkString(out, "unsubscribe");
+                writeBulkString(out, ch);
+                out.write(
+                    (":" + subscribedChannels.size() + "\r\n").getBytes(StandardCharsets.UTF_8));
+              }
+            }
+            out.flush();
+          }
+          continue;
+        }
+
+        if (!subscribedChannels.isEmpty()) {
+          synchronized (out) {
+            if (command.equals("PING")) {
+              String msg = cmdArgs.size() >= 2 ? cmdArgs.get(1) : "";
+              writeStringArray(out, List.of("pong", msg));
+            } else if (command.equals("QUIT")) {
+              writeSimpleString(out, "OK");
+              out.flush();
+              break;
+            } else if (!command.equals("PSUBSCRIBE")
+                && !command.equals("PUNSUBSCRIBE")
+                && !command.equals("RESET")) {
+              writeError(
+                  out,
+                  "ERR Can't execute '"
+                      + cmdArgs.get(0).toLowerCase()
+                      + "': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context");
+            }
+            out.flush();
+          }
+          continue;
+        }
 
         if (command.equals("REPLCONF")) {
           if (cmdArgs.size() >= 3 && cmdArgs.get(1).equalsIgnoreCase("ACK")) {
@@ -655,14 +744,24 @@ public class Main {
           continue;
         }
 
-        executeCommand(cmdArgs, out, !isReplica, true);
-        out.flush();
+        synchronized (out) {
+          executeCommand(cmdArgs, out, !isReplica, true);
+          out.flush();
+        }
       }
     } catch (IOException e) {
       System.out.println("IOException: " + e.getMessage());
     } finally {
       if (thisReplica != null) {
         replicas.remove(thisReplica);
+      }
+      if (clientOutRef != null) {
+        for (String ch : subscribedChannels) {
+          Set<OutputStream> subs = pubsubChannels.get(ch);
+          if (subs != null) {
+            subs.remove(clientOutRef);
+          }
+        }
       }
     }
   }
@@ -699,6 +798,27 @@ public class Main {
 
     if (command.equals("PING")) {
       writeSimpleString(out, "PONG");
+
+    } else if (command.equals("PUBLISH") && cmdArgs.size() >= 3) {
+      String channel = cmdArgs.get(1);
+      String message = cmdArgs.get(2);
+      Set<OutputStream> subs = pubsubChannels.get(channel);
+      int delivered = 0;
+      if (subs != null) {
+        byte[] msgBytes = encodeStringArray(List.of("message", channel, message));
+        for (OutputStream subOut : subs) {
+          try {
+            synchronized (subOut) {
+              subOut.write(msgBytes);
+              subOut.flush();
+            }
+            delivered++;
+          } catch (IOException e) {
+            subs.remove(subOut);
+          }
+        }
+      }
+      out.write((":" + delivered + "\r\n").getBytes(StandardCharsets.UTF_8));
 
     } else if (command.equals("INFO")) {
       String role = isReplica ? "slave" : "master";
