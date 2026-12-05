@@ -14,10 +14,12 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
@@ -129,6 +131,12 @@ public class Main {
       return bytesRead;
     }
   }
+
+  private static final double GEO_MIN_LAT = -85.05112878;
+  private static final double GEO_MAX_LAT = 85.05112878;
+  private static final double GEO_MIN_LON = -180.0;
+  private static final double GEO_MAX_LON = 180.0;
+  private static final double GEO_EARTH_RADIUS_METERS = 6372797.560856;
 
   private static final Map<String, Entry> store = new ConcurrentHashMap<>();
   private static final Map<String, List<String>> listStore = new ConcurrentHashMap<>();
@@ -842,6 +850,71 @@ public class Main {
     return entry.rawBytes;
   }
 
+  private static long encodeGeohash(double lon, double lat) {
+    double normLat = (lat - GEO_MIN_LAT) / (GEO_MAX_LAT - GEO_MIN_LAT);
+    double normLon = (lon - GEO_MIN_LON) / (GEO_MAX_LON - GEO_MIN_LON);
+    long maxGrid = (1L << 26) - 1;
+    long latInt = Math.min(Math.max((long) (normLat * (1L << 26)), 0L), maxGrid);
+    long lonInt = Math.min(Math.max((long) (normLon * (1L << 26)), 0L), maxGrid);
+
+    long hash = 0;
+    for (int i = 25; i >= 0; i--) {
+      hash = (hash << 1) | ((lonInt >> i) & 1L);
+      hash = (hash << 1) | ((latInt >> i) & 1L);
+    }
+    return hash;
+  }
+
+  private static double[] decodeGeohash(double score) {
+    long hash = (long) score;
+    long lonInt = 0;
+    long latInt = 0;
+    for (int i = 25; i >= 0; i--) {
+      lonInt = (lonInt << 1) | ((hash >> (2 * i + 1)) & 1L);
+      latInt = (latInt << 1) | ((hash >> (2 * i)) & 1L);
+    }
+    double lon = GEO_MIN_LON + ((lonInt + 0.5) / (double) (1L << 26)) * (GEO_MAX_LON - GEO_MIN_LON);
+    double lat = GEO_MIN_LAT + ((latInt + 0.5) / (double) (1L << 26)) * (GEO_MAX_LAT - GEO_MIN_LAT);
+    return new double[] {lon, lat};
+  }
+
+  private static double geohashDistanceMeters(double lon1, double lat1, double lon2, double lat2) {
+    double dLat = Math.toRadians(lat2 - lat1);
+    double dLon = Math.toRadians(lon2 - lon1);
+    double a =
+        Math.sin(dLat / 2.0) * Math.sin(dLat / 2.0)
+            + Math.cos(Math.toRadians(lat1))
+                * Math.cos(Math.toRadians(lat2))
+                * Math.sin(dLon / 2.0)
+                * Math.sin(dLon / 2.0);
+    double c = 2.0 * Math.asin(Math.sqrt(a));
+    return GEO_EARTH_RADIUS_METERS * c;
+  }
+
+  private static double unitToMeters(double value, String unit) {
+    String u = unit.toLowerCase();
+    if (u.equals("km")) {
+      return value * 1000.0;
+    } else if (u.equals("mi")) {
+      return value * 1609.34;
+    } else if (u.equals("ft")) {
+      return value * 0.3048;
+    }
+    return value;
+  }
+
+  private static double metersToUnit(double meters, String unit) {
+    String u = unit.toLowerCase();
+    if (u.equals("km")) {
+      return meters / 1000.0;
+    } else if (u.equals("mi")) {
+      return meters / 1609.34;
+    } else if (u.equals("ft")) {
+      return meters / 0.3048;
+    }
+    return meters;
+  }
+
   private static void executeCommand(
       List<String> cmdArgs, OutputStream out, boolean propagate, boolean logAof)
       throws IOException {
@@ -1231,6 +1304,191 @@ public class Main {
           }
         }
       }
+
+    } else if (command.equals("GEOADD") && cmdArgs.size() >= 5 && (cmdArgs.size() - 2) % 3 == 0) {
+      String key = cmdArgs.get(1);
+      List<double[]> coords = new ArrayList<>();
+      List<String> members = new ArrayList<>();
+
+      for (int i = 2; i < cmdArgs.size(); i += 3) {
+        double lon = Double.parseDouble(cmdArgs.get(i));
+        double lat = Double.parseDouble(cmdArgs.get(i + 1));
+        String member = cmdArgs.get(i + 2);
+        if (lon < GEO_MIN_LON || lon > GEO_MAX_LON || lat < GEO_MIN_LAT || lat > GEO_MAX_LAT) {
+          writeError(
+              out,
+              "ERR invalid longitude,latitude pair "
+                  + cmdArgs.get(i)
+                  + ","
+                  + cmdArgs.get(i + 1));
+          return;
+        }
+        coords.add(new double[] {lon, lat});
+        members.add(member);
+      }
+
+      int addedCount = 0;
+      synchronized (zsetLock) {
+        SortedSetData zset = zsetStore.computeIfAbsent(key, k -> new SortedSetData());
+        for (int i = 0; i < members.size(); i++) {
+          double score = (double) encodeGeohash(coords.get(i)[0], coords.get(i)[1]);
+          String member = members.get(i);
+          Double oldScore = zset.scores.get(member);
+          if (oldScore == null) {
+            zset.scores.put(member, score);
+            zset.entries.add(new ZSetEntry(member, score));
+            addedCount++;
+          } else if (Double.compare(oldScore, score) != 0) {
+            zset.entries.remove(new ZSetEntry(member, oldScore));
+            zset.scores.put(member, score);
+            zset.entries.add(new ZSetEntry(member, score));
+          }
+        }
+        bumpKeyVersion(key);
+      }
+      if (propagate) {
+        propagateToReplicas(cmdArgs);
+      }
+      if (logAof) {
+        appendToAof(cmdArgs);
+      }
+      out.write((":" + addedCount + "\r\n").getBytes(StandardCharsets.UTF_8));
+
+    } else if (command.equals("GEOPOS") && cmdArgs.size() >= 2) {
+      String key = cmdArgs.get(1);
+      int count = cmdArgs.size() - 2;
+      out.write(("*" + count + "\r\n").getBytes(StandardCharsets.UTF_8));
+
+      synchronized (zsetLock) {
+        SortedSetData zset = zsetStore.get(key);
+        for (int i = 2; i < cmdArgs.size(); i++) {
+          String member = cmdArgs.get(i);
+          Double score = (zset == null) ? null : zset.scores.get(member);
+          if (score == null) {
+            out.write("*-1\r\n".getBytes(StandardCharsets.UTF_8));
+          } else {
+            double[] lonLat = decodeGeohash(score);
+            writeStringArray(
+                out, List.of(Double.toString(lonLat[0]), Double.toString(lonLat[1])));
+          }
+        }
+      }
+
+    } else if (command.equals("GEODIST") && cmdArgs.size() >= 4) {
+      String key = cmdArgs.get(1);
+      String m1 = cmdArgs.get(2);
+      String m2 = cmdArgs.get(3);
+      String unit = cmdArgs.size() >= 5 ? cmdArgs.get(4) : "m";
+
+      Double s1;
+      Double s2;
+      synchronized (zsetLock) {
+        SortedSetData zset = zsetStore.get(key);
+        s1 = (zset == null) ? null : zset.scores.get(m1);
+        s2 = (zset == null) ? null : zset.scores.get(m2);
+      }
+
+      if (s1 == null || s2 == null) {
+        out.write("$-1\r\n".getBytes(StandardCharsets.UTF_8));
+      } else {
+        double[] c1 = decodeGeohash(s1);
+        double[] c2 = decodeGeohash(s2);
+        double distMeters = geohashDistanceMeters(c1[0], c1[1], c2[0], c2[1]);
+        double distUnit = metersToUnit(distMeters, unit);
+        writeBulkString(out, String.format(Locale.US, "%.4f", distUnit));
+      }
+
+    } else if (command.equals("GEOSEARCH") && cmdArgs.size() >= 6) {
+      String key = cmdArgs.get(1);
+      String fromMember = null;
+      double centerLon = 0;
+      double centerLat = 0;
+      boolean hasCenter = false;
+      boolean isRadius = false;
+      double radiusMeters = 0;
+      double boxWidthMeters = 0;
+      double boxHeightMeters = 0;
+      boolean sortAsc = false;
+      boolean sortDesc = false;
+      int limit = -1;
+
+      for (int i = 2; i < cmdArgs.size(); i++) {
+        String opt = cmdArgs.get(i).toUpperCase();
+        if (opt.equals("FROMMEMBER") && i + 1 < cmdArgs.size()) {
+          fromMember = cmdArgs.get(++i);
+        } else if (opt.equals("FROMLONLAT") && i + 2 < cmdArgs.size()) {
+          centerLon = Double.parseDouble(cmdArgs.get(++i));
+          centerLat = Double.parseDouble(cmdArgs.get(++i));
+          hasCenter = true;
+        } else if (opt.equals("BYRADIUS") && i + 2 < cmdArgs.size()) {
+          isRadius = true;
+          double r = Double.parseDouble(cmdArgs.get(++i));
+          String u = cmdArgs.get(++i);
+          radiusMeters = unitToMeters(r, u);
+        } else if (opt.equals("BYBOX") && i + 3 < cmdArgs.size()) {
+          isRadius = false;
+          double w = Double.parseDouble(cmdArgs.get(++i));
+          double h = Double.parseDouble(cmdArgs.get(++i));
+          String u = cmdArgs.get(++i);
+          boxWidthMeters = unitToMeters(w, u);
+          boxHeightMeters = unitToMeters(h, u);
+        } else if (opt.equals("ASC")) {
+          sortAsc = true;
+        } else if (opt.equals("DESC")) {
+          sortDesc = true;
+        } else if (opt.equals("COUNT") && i + 1 < cmdArgs.size()) {
+          limit = Integer.parseInt(cmdArgs.get(++i));
+        }
+      }
+
+      List<String> matches = new ArrayList<>();
+      synchronized (zsetLock) {
+        SortedSetData zset = zsetStore.get(key);
+        if (zset != null && !zset.entries.isEmpty()) {
+          if (!hasCenter && fromMember != null) {
+            Double memberScore = zset.scores.get(fromMember);
+            if (memberScore != null) {
+              double[] c = decodeGeohash(memberScore);
+              centerLon = c[0];
+              centerLat = c[1];
+              hasCenter = true;
+            }
+          }
+
+          if (hasCenter) {
+            final double cLon = centerLon;
+            final double cLat = centerLat;
+            List<Map.Entry<String, Double>> found = new ArrayList<>();
+            for (ZSetEntry e : zset.entries) {
+              double[] pos = decodeGeohash(e.score);
+              double dist = geohashDistanceMeters(cLon, cLat, pos[0], pos[1]);
+              boolean inRange;
+              if (isRadius) {
+                inRange = dist <= radiusMeters;
+              } else {
+                double dx = geohashDistanceMeters(cLon, cLat, pos[0], cLat);
+                double dy = geohashDistanceMeters(cLon, cLat, cLon, pos[1]);
+                inRange = (dx <= boxWidthMeters / 2.0) && (dy <= boxHeightMeters / 2.0);
+              }
+              if (inRange) {
+                found.add(Map.entry(e.member, dist));
+              }
+            }
+
+            if (sortAsc) {
+              found.sort((a, b) -> Double.compare(a.getValue(), b.getValue()));
+            } else if (sortDesc) {
+              found.sort((a, b) -> Double.compare(b.getValue(), a.getValue()));
+            }
+
+            int max = (limit > 0) ? Math.min(limit, found.size()) : found.size();
+            for (int i = 0; i < max; i++) {
+              matches.add(found.get(i).getKey());
+            }
+          }
+        }
+      }
+      writeStringArray(out, matches);
 
     } else if (command.equals("ZADD") && cmdArgs.size() >= 4 && (cmdArgs.size() - 2) % 2 == 0) {
       String key = cmdArgs.get(1);
