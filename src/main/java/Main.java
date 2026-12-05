@@ -19,6 +19,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CopyOnWriteArraySet;
@@ -53,6 +54,30 @@ public class Main {
     final List<StreamEntry> entries = new ArrayList<>();
     long lastMs = -1;
     long lastSeq = -1;
+  }
+
+  private static class ZSetEntry implements Comparable<ZSetEntry> {
+    final String member;
+    final double score;
+
+    ZSetEntry(String member, double score) {
+      this.member = member;
+      this.score = score;
+    }
+
+    @Override
+    public int compareTo(ZSetEntry other) {
+      int cmp = Double.compare(this.score, other.score);
+      if (cmp != 0) {
+        return cmp;
+      }
+      return this.member.compareTo(other.member);
+    }
+  }
+
+  private static class SortedSetData {
+    final Map<String, Double> scores = new HashMap<>();
+    final TreeSet<ZSetEntry> entries = new TreeSet<>();
   }
 
   private static class ReplicaInfo {
@@ -98,10 +123,12 @@ public class Main {
   private static final Map<String, Entry> store = new ConcurrentHashMap<>();
   private static final Map<String, List<String>> listStore = new ConcurrentHashMap<>();
   private static final Map<String, StreamData> streamStore = new ConcurrentHashMap<>();
+  private static final Map<String, SortedSetData> zsetStore = new ConcurrentHashMap<>();
   private static final Map<String, Long> keyVersions = new ConcurrentHashMap<>();
   private static final Map<String, Set<OutputStream>> pubsubChannels = new ConcurrentHashMap<>();
   private static final Object listLock = new Object();
   private static final Object streamLock = new Object();
+  private static final Object zsetLock = new Object();
 
   private static int port = 6379;
   private static String rdbDir = System.getProperty("user.dir");
@@ -981,9 +1008,153 @@ public class Main {
             StreamData s = streamStore.get(key);
             isStream = (s != null && !s.entries.isEmpty());
           }
-          writeSimpleString(out, isStream ? "stream" : "none");
+          if (isStream) {
+            writeSimpleString(out, "stream");
+          } else {
+            boolean isZSet;
+            synchronized (zsetLock) {
+              SortedSetData z = zsetStore.get(key);
+              isZSet = (z != null && !z.entries.isEmpty());
+            }
+            writeSimpleString(out, isZSet ? "zset" : "none");
+          }
         }
       }
+
+    } else if (command.equals("ZADD") && cmdArgs.size() >= 4 && (cmdArgs.size() - 2) % 2 == 0) {
+      String key = cmdArgs.get(1);
+      int addedCount = 0;
+      synchronized (zsetLock) {
+        SortedSetData zset = zsetStore.computeIfAbsent(key, k -> new SortedSetData());
+        for (int i = 2; i < cmdArgs.size(); i += 2) {
+          double score = Double.parseDouble(cmdArgs.get(i));
+          String member = cmdArgs.get(i + 1);
+          Double oldScore = zset.scores.get(member);
+          if (oldScore == null) {
+            zset.scores.put(member, score);
+            zset.entries.add(new ZSetEntry(member, score));
+            addedCount++;
+          } else if (Double.compare(oldScore, score) != 0) {
+            zset.entries.remove(new ZSetEntry(member, oldScore));
+            zset.scores.put(member, score);
+            zset.entries.add(new ZSetEntry(member, score));
+          }
+        }
+        bumpKeyVersion(key);
+      }
+      if (propagate) {
+        propagateToReplicas(cmdArgs);
+      }
+      if (logAof) {
+        appendToAof(cmdArgs);
+      }
+      out.write((":" + addedCount + "\r\n").getBytes(StandardCharsets.UTF_8));
+
+    } else if (command.equals("ZRANK") && cmdArgs.size() >= 3) {
+      String key = cmdArgs.get(1);
+      String member = cmdArgs.get(2);
+      int rank = -1;
+      synchronized (zsetLock) {
+        SortedSetData zset = zsetStore.get(key);
+        if (zset != null && zset.scores.containsKey(member)) {
+          int idx = 0;
+          for (ZSetEntry e : zset.entries) {
+            if (e.member.equals(member)) {
+              rank = idx;
+              break;
+            }
+            idx++;
+          }
+        }
+      }
+      if (rank == -1) {
+        out.write("$-1\r\n".getBytes(StandardCharsets.UTF_8));
+      } else {
+        out.write((":" + rank + "\r\n").getBytes(StandardCharsets.UTF_8));
+      }
+
+    } else if (command.equals("ZRANGE") && cmdArgs.size() >= 4) {
+      String key = cmdArgs.get(1);
+      int start = Integer.parseInt(cmdArgs.get(2));
+      int stop = Integer.parseInt(cmdArgs.get(3));
+
+      List<String> result = new ArrayList<>();
+      synchronized (zsetLock) {
+        SortedSetData zset = zsetStore.get(key);
+        if (zset != null && !zset.entries.isEmpty()) {
+          int size = zset.entries.size();
+          if (start < 0) start = size + start;
+          if (stop < 0) stop = size + stop;
+          if (start < 0) start = 0;
+
+          if (start < size && start <= stop && stop >= 0) {
+            int actualStop = Math.min(stop, size - 1);
+            int idx = 0;
+            for (ZSetEntry e : zset.entries) {
+              if (idx >= start && idx <= actualStop) {
+                result.add(e.member);
+              } else if (idx > actualStop) {
+                break;
+              }
+              idx++;
+            }
+          }
+        }
+      }
+      writeStringArray(out, result);
+
+    } else if (command.equals("ZCARD") && cmdArgs.size() >= 2) {
+      String key = cmdArgs.get(1);
+      int size;
+      synchronized (zsetLock) {
+        SortedSetData zset = zsetStore.get(key);
+        size = (zset == null) ? 0 : zset.entries.size();
+      }
+      out.write((":" + size + "\r\n").getBytes(StandardCharsets.UTF_8));
+
+    } else if (command.equals("ZSCORE") && cmdArgs.size() >= 3) {
+      String key = cmdArgs.get(1);
+      String member = cmdArgs.get(2);
+      Double score;
+      synchronized (zsetLock) {
+        SortedSetData zset = zsetStore.get(key);
+        score = (zset == null) ? null : zset.scores.get(member);
+      }
+      if (score == null) {
+        out.write("$-1\r\n".getBytes(StandardCharsets.UTF_8));
+      } else {
+        writeBulkString(out, formatScore(score));
+      }
+
+    } else if (command.equals("ZREM") && cmdArgs.size() >= 3) {
+      String key = cmdArgs.get(1);
+      int removedCount = 0;
+      synchronized (zsetLock) {
+        SortedSetData zset = zsetStore.get(key);
+        if (zset != null) {
+          for (int i = 2; i < cmdArgs.size(); i++) {
+            String member = cmdArgs.get(i);
+            Double oldScore = zset.scores.remove(member);
+            if (oldScore != null) {
+              zset.entries.remove(new ZSetEntry(member, oldScore));
+              removedCount++;
+            }
+          }
+          if (removedCount > 0) {
+            bumpKeyVersion(key);
+            if (zset.entries.isEmpty()) {
+              zsetStore.remove(key);
+            }
+          }
+        }
+      }
+      if (removedCount > 0 && propagate) {
+        propagateToReplicas(cmdArgs);
+      }
+      if (removedCount > 0 && logAof) {
+        appendToAof(cmdArgs);
+      }
+      out.write((":" + removedCount + "\r\n").getBytes(StandardCharsets.UTF_8));
 
     } else if (command.equals("RPUSH") && cmdArgs.size() >= 3) {
       String key = cmdArgs.get(1);
@@ -1350,6 +1521,13 @@ public class Main {
     } else {
       writeError(out, "ERR unknown command '" + command + "'");
     }
+  }
+
+  private static String formatScore(double score) {
+    if (score == (long) score) {
+      return Long.toString((long) score);
+    }
+    return Double.toString(score);
   }
 
   private static boolean matchesGlob(String pattern, String text) {
