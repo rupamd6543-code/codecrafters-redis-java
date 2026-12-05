@@ -960,6 +960,12 @@ public class Main {
         out.write("$-1\r\n".getBytes(StandardCharsets.UTF_8));
       }
 
+    } else if (command.equals("STRLEN") && cmdArgs.size() >= 2) {
+      String key = cmdArgs.get(1);
+      byte[] bytes = getActiveBytes(key);
+      int len = (bytes == null) ? 0 : bytes.length;
+      out.write((":" + len + "\r\n").getBytes(StandardCharsets.UTF_8));
+
     } else if (command.equals("SETBIT") && cmdArgs.size() >= 4) {
       String key = cmdArgs.get(1);
       long offset = Long.parseLong(cmdArgs.get(2));
