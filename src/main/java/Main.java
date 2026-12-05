@@ -10,11 +10,12 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -92,6 +93,27 @@ public class Main {
     final TreeSet<ZSetEntry> entries = new TreeSet<>();
   }
 
+  private static class GeoMatch {
+    final String member;
+    final double dist;
+
+    GeoMatch(String member, double dist) {
+      this.member = member;
+      this.dist = dist;
+    }
+  }
+
+  private static class AclUser {
+    final String username;
+    boolean nopass;
+    final List<String> passwords = new ArrayList<>();
+
+    AclUser(String username, boolean nopass) {
+      this.username = username;
+      this.nopass = nopass;
+    }
+  }
+
   private static class ReplicaInfo {
     final OutputStream out;
     volatile long ackOffset = 0;
@@ -144,9 +166,14 @@ public class Main {
   private static final Map<String, SortedSetData> zsetStore = new ConcurrentHashMap<>();
   private static final Map<String, Long> keyVersions = new ConcurrentHashMap<>();
   private static final Map<String, Set<OutputStream>> pubsubChannels = new ConcurrentHashMap<>();
+  private static final Map<String, AclUser> aclUsers = new ConcurrentHashMap<>();
   private static final Object listLock = new Object();
   private static final Object streamLock = new Object();
   private static final Object zsetLock = new Object();
+
+  static {
+    aclUsers.put("default", new AclUser("default", true));
+  }
 
   private static int port = 6379;
   private static String rdbDir = System.getProperty("user.dir");
@@ -178,6 +205,20 @@ public class Main {
 
   private static void bumpKeyVersion(String key) {
     keyVersions.merge(key, 1L, Long::sum);
+  }
+
+  private static String sha256Hex(String input) {
+    try {
+      MessageDigest md = MessageDigest.getInstance("SHA-256");
+      byte[] hash = md.digest(input.getBytes(StandardCharsets.UTF_8));
+      StringBuilder sb = new StringBuilder(hash.length * 2);
+      for (byte b : hash) {
+        sb.append(String.format("%02x", b & 0xFF));
+      }
+      return sb.toString();
+    } catch (NoSuchAlgorithmException e) {
+      throw new RuntimeException(e);
+    }
   }
 
   public static void main(String[] args) {
@@ -513,6 +554,10 @@ public class Main {
     Set<String> subscribedChannels = new LinkedHashSet<>();
     OutputStream clientOutRef = null;
 
+    AclUser defaultUser = aclUsers.get("default");
+    boolean authenticated = (defaultUser != null && defaultUser.nopass);
+    String currentUsername = authenticated ? "default" : null;
+
     try (clientSocket;
         InputStream in = clientSocket.getInputStream();
         OutputStream out = clientSocket.getOutputStream()) {
@@ -532,6 +577,106 @@ public class Main {
         }
 
         String command = cmdArgs.get(0).toUpperCase();
+
+        if (command.equals("AUTH")) {
+          String targetUser;
+          String password;
+          if (cmdArgs.size() == 2) {
+            targetUser = "default";
+            password = cmdArgs.get(1);
+          } else if (cmdArgs.size() >= 3) {
+            targetUser = cmdArgs.get(1);
+            password = cmdArgs.get(2);
+          } else {
+            writeError(out, "ERR wrong number of arguments for 'auth' command");
+            out.flush();
+            continue;
+          }
+
+          AclUser user = aclUsers.get(targetUser);
+          boolean valid = false;
+          if (user != null) {
+            synchronized (user) {
+              if (user.nopass || user.passwords.contains(sha256Hex(password))) {
+                valid = true;
+              }
+            }
+          }
+
+          if (valid) {
+            authenticated = true;
+            currentUsername = targetUser;
+            writeSimpleString(out, "OK");
+          } else {
+            writeError(out, "WRONGPASS invalid username-password pair or user is disabled.");
+          }
+          out.flush();
+          continue;
+        }
+
+        if (!authenticated) {
+          if (command.equals("QUIT")) {
+            writeSimpleString(out, "OK");
+            out.flush();
+            break;
+          }
+          writeError(out, "NOAUTH Authentication required.");
+          out.flush();
+          continue;
+        }
+
+        if (command.equals("ACL") && cmdArgs.size() >= 2) {
+          String sub = cmdArgs.get(1).toUpperCase();
+          if (sub.equals("WHOAMI")) {
+            writeBulkString(out, currentUsername != null ? currentUsername : "default");
+          } else if (sub.equals("GETUSER") && cmdArgs.size() >= 3) {
+            AclUser user = aclUsers.get(cmdArgs.get(2));
+            if (user == null) {
+              out.write("$-1\r\n".getBytes(StandardCharsets.UTF_8));
+            } else {
+              synchronized (user) {
+                out.write("*4\r\n".getBytes(StandardCharsets.UTF_8));
+                writeBulkString(out, "flags");
+                if (user.nopass) {
+                  writeStringArray(out, List.of("nopass"));
+                } else {
+                  writeStringArray(out, Collections.emptyList());
+                }
+                writeBulkString(out, "passwords");
+                writeStringArray(out, user.passwords);
+              }
+            }
+          } else if (sub.equals("SETUSER") && cmdArgs.size() >= 3) {
+            String targetUser = cmdArgs.get(2);
+            AclUser user = aclUsers.computeIfAbsent(targetUser, k -> new AclUser(k, false));
+            synchronized (user) {
+              for (int i = 3; i < cmdArgs.size(); i++) {
+                String rule = cmdArgs.get(i);
+                if (rule.startsWith(">")) {
+                  String hash = sha256Hex(rule.substring(1));
+                  if (!user.passwords.contains(hash)) {
+                    user.passwords.add(hash);
+                  }
+                  user.nopass = false;
+                } else if (rule.startsWith("<")) {
+                  String hash = sha256Hex(rule.substring(1));
+                  user.passwords.remove(hash);
+                } else if (rule.equalsIgnoreCase("nopass")) {
+                  user.nopass = true;
+                  user.passwords.clear();
+                } else if (rule.equalsIgnoreCase("resetpass")) {
+                  user.passwords.clear();
+                  user.nopass = false;
+                }
+              }
+            }
+            writeSimpleString(out, "OK");
+          } else {
+            writeError(out, "ERR Unknown subcommand or wrong number of arguments for 'acl'");
+          }
+          out.flush();
+          continue;
+        }
 
         if (command.equals("SUBSCRIBE")) {
           synchronized (out) {
@@ -1458,7 +1603,7 @@ public class Main {
           if (hasCenter) {
             final double cLon = centerLon;
             final double cLat = centerLat;
-            List<Map.Entry<String, Double>> found = new ArrayList<>();
+            List<GeoMatch> found = new ArrayList<>();
             for (ZSetEntry e : zset.entries) {
               double[] pos = decodeGeohash(e.score);
               double dist = geohashDistanceMeters(cLon, cLat, pos[0], pos[1]);
@@ -1471,19 +1616,19 @@ public class Main {
                 inRange = (dx <= boxWidthMeters / 2.0) && (dy <= boxHeightMeters / 2.0);
               }
               if (inRange) {
-                found.add(Map.entry(e.member, dist));
+                found.add(new GeoMatch(e.member, dist));
               }
             }
 
             if (sortAsc) {
-              found.sort((a, b) -> Double.compare(a.getValue(), b.getValue()));
+              found.sort((a, b) -> Double.compare(a.dist, b.dist));
             } else if (sortDesc) {
-              found.sort((a, b) -> Double.compare(b.getValue(), a.getValue()));
+              found.sort((a, b) -> Double.compare(b.dist, a.dist));
             }
 
             int max = (limit > 0) ? Math.min(limit, found.size()) : found.size();
             for (int i = 0; i < max; i++) {
-              matches.add(found.get(i).getKey());
+              matches.add(found.get(i).member);
             }
           }
         }
