@@ -11,6 +11,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
@@ -27,12 +28,21 @@ import java.util.concurrent.atomic.AtomicLong;
 
 public class Main {
   private static class Entry {
-    final String value;
+    final byte[] rawBytes;
     final long expiresAt; // -1 means no expiry
 
     Entry(String value, long expiresAt) {
-      this.value = value;
+      this.rawBytes = value.getBytes(StandardCharsets.UTF_8);
       this.expiresAt = expiresAt;
+    }
+
+    Entry(byte[] rawBytes, long expiresAt) {
+      this.rawBytes = rawBytes;
+      this.expiresAt = expiresAt;
+    }
+
+    String asString() {
+      return new String(rawBytes, StandardCharsets.UTF_8);
     }
   }
 
@@ -818,6 +828,20 @@ public class Main {
     }
   }
 
+  private static byte[] getActiveBytes(String key) {
+    Entry entry = store.get(key);
+    if (entry == null) {
+      return null;
+    }
+    if (entry.expiresAt != -1 && System.currentTimeMillis() > entry.expiresAt) {
+      if (store.remove(key, entry)) {
+        bumpKeyVersion(key);
+      }
+      return null;
+    }
+    return entry.rawBytes;
+  }
+
   private static void executeCommand(
       List<String> cmdArgs, OutputStream out, boolean propagate, boolean logAof)
       throws IOException {
@@ -929,20 +953,201 @@ public class Main {
 
     } else if (command.equals("GET") && cmdArgs.size() >= 2) {
       String key = cmdArgs.get(1);
-      Entry entry = store.get(key);
-
-      if (entry != null) {
-        if (entry.expiresAt != -1 && System.currentTimeMillis() > entry.expiresAt) {
-          if (store.remove(key, entry)) {
-            bumpKeyVersion(key);
-          }
-          out.write("$-1\r\n".getBytes(StandardCharsets.UTF_8));
-        } else {
-          writeBulkString(out, entry.value);
-        }
+      byte[] bytes = getActiveBytes(key);
+      if (bytes != null) {
+        writeBulkBytes(out, bytes);
       } else {
         out.write("$-1\r\n".getBytes(StandardCharsets.UTF_8));
       }
+
+    } else if (command.equals("SETBIT") && cmdArgs.size() >= 4) {
+      String key = cmdArgs.get(1);
+      long offset = Long.parseLong(cmdArgs.get(2));
+      int bit = Integer.parseInt(cmdArgs.get(3));
+
+      if (offset < 0) {
+        writeError(out, "ERR bit offset is not an integer or out of range");
+        return;
+      }
+      if (bit != 0 && bit != 1) {
+        writeError(out, "ERR bit is not an integer or out of range");
+        return;
+      }
+
+      int byteIndex = (int) (offset / 8);
+      int bitPosition = 7 - (int) (offset % 8);
+      final int[] oldBitHolder = new int[1];
+
+      store.compute(
+          key,
+          (k, existing) -> {
+            long now = System.currentTimeMillis();
+            byte[] bytes;
+            long exp = -1;
+            if (existing == null || (existing.expiresAt != -1 && now > existing.expiresAt)) {
+              bytes = new byte[byteIndex + 1];
+            } else {
+              exp = existing.expiresAt;
+              if (existing.rawBytes.length <= byteIndex) {
+                bytes = Arrays.copyOf(existing.rawBytes, byteIndex + 1);
+              } else {
+                bytes = Arrays.copyOf(existing.rawBytes, existing.rawBytes.length);
+              }
+            }
+
+            oldBitHolder[0] = (bytes[byteIndex] >> bitPosition) & 1;
+            if (bit == 1) {
+              bytes[byteIndex] = (byte) (bytes[byteIndex] | (1 << bitPosition));
+            } else {
+              bytes[byteIndex] = (byte) (bytes[byteIndex] & ~(1 << bitPosition));
+            }
+            return new Entry(bytes, exp);
+          });
+
+      bumpKeyVersion(key);
+      if (propagate) {
+        propagateToReplicas(cmdArgs);
+      }
+      if (logAof) {
+        appendToAof(cmdArgs);
+      }
+      out.write((":" + oldBitHolder[0] + "\r\n").getBytes(StandardCharsets.UTF_8));
+
+    } else if (command.equals("GETBIT") && cmdArgs.size() >= 3) {
+      String key = cmdArgs.get(1);
+      long offset = Long.parseLong(cmdArgs.get(2));
+      int bit = 0;
+
+      if (offset >= 0) {
+        byte[] bytes = getActiveBytes(key);
+        if (bytes != null) {
+          long byteIndex = offset / 8;
+          if (byteIndex < bytes.length) {
+            int bitPosition = 7 - (int) (offset % 8);
+            bit = (bytes[(int) byteIndex] >> bitPosition) & 1;
+          }
+        }
+      }
+      out.write((":" + bit + "\r\n").getBytes(StandardCharsets.UTF_8));
+
+    } else if (command.equals("BITCOUNT") && cmdArgs.size() >= 2) {
+      String key = cmdArgs.get(1);
+      byte[] bytes = getActiveBytes(key);
+      long count = 0;
+
+      if (bytes != null && bytes.length > 0) {
+        if (cmdArgs.size() == 2) {
+          for (byte b : bytes) {
+            count += Integer.bitCount(b & 0xFF);
+          }
+        } else if (cmdArgs.size() >= 4) {
+          long start = Long.parseLong(cmdArgs.get(2));
+          long end = Long.parseLong(cmdArgs.get(3));
+          boolean isBitMode = cmdArgs.size() >= 5 && cmdArgs.get(4).equalsIgnoreCase("BIT");
+
+          if (!isBitMode) {
+            int len = bytes.length;
+            if (start < 0) start += len;
+            if (end < 0) end += len;
+            if (start < 0) start = 0;
+            if (end >= len) end = len - 1;
+            if (start <= end && start < len && end >= 0) {
+              for (int i = (int) start; i <= (int) end; i++) {
+                count += Integer.bitCount(bytes[i] & 0xFF);
+              }
+            }
+          } else {
+            long totalBits = (long) bytes.length * 8L;
+            if (start < 0) start += totalBits;
+            if (end < 0) end += totalBits;
+            if (start < 0) start = 0;
+            if (end >= totalBits) end = totalBits - 1;
+            if (start <= end && start < totalBits && end >= 0) {
+              for (long bitIdx = start; bitIdx <= end; bitIdx++) {
+                int byteIdx = (int) (bitIdx / 8);
+                int bitPos = 7 - (int) (bitIdx % 8);
+                if (((bytes[byteIdx] >> bitPos) & 1) == 1) {
+                  count++;
+                }
+              }
+            }
+          }
+        }
+      }
+      out.write((":" + count + "\r\n").getBytes(StandardCharsets.UTF_8));
+
+    } else if (command.equals("BITOP") && cmdArgs.size() >= 4) {
+      String op = cmdArgs.get(1).toUpperCase();
+      String destKey = cmdArgs.get(2);
+      List<byte[]> sources = new ArrayList<>();
+      int maxLen = 0;
+      for (int i = 3; i < cmdArgs.size(); i++) {
+        byte[] src = getActiveBytes(cmdArgs.get(i));
+        if (src == null) {
+          src = new byte[0];
+        }
+        sources.add(src);
+        if (src.length > maxLen) {
+          maxLen = src.length;
+        }
+      }
+
+      if (maxLen == 0) {
+        store.remove(destKey);
+        bumpKeyVersion(destKey);
+        if (propagate) {
+          propagateToReplicas(cmdArgs);
+        }
+        if (logAof) {
+          appendToAof(cmdArgs);
+        }
+        out.write(":0\r\n".getBytes(StandardCharsets.UTF_8));
+        return;
+      }
+
+      byte[] result = new byte[maxLen];
+      if (op.equals("AND")) {
+        byte[] first = sources.get(0);
+        for (int i = 0; i < maxLen; i++) {
+          byte b = (i < first.length) ? first[i] : 0;
+          for (int s = 1; s < sources.size(); s++) {
+            byte[] src = sources.get(s);
+            byte other = (i < src.length) ? src[i] : 0;
+            b = (byte) (b & other);
+          }
+          result[i] = b;
+        }
+      } else if (op.equals("OR")) {
+        for (byte[] src : sources) {
+          for (int i = 0; i < src.length; i++) {
+            result[i] = (byte) (result[i] | src[i]);
+          }
+        }
+      } else if (op.equals("XOR")) {
+        for (byte[] src : sources) {
+          for (int i = 0; i < src.length; i++) {
+            result[i] = (byte) (result[i] ^ src[i]);
+          }
+        }
+      } else if (op.equals("NOT")) {
+        byte[] first = sources.get(0);
+        for (int i = 0; i < maxLen; i++) {
+          result[i] = (byte) (~first[i]);
+        }
+      } else {
+        writeError(out, "ERR syntax error");
+        return;
+      }
+
+      store.put(destKey, new Entry(result, -1));
+      bumpKeyVersion(destKey);
+      if (propagate) {
+        propagateToReplicas(cmdArgs);
+      }
+      if (logAof) {
+        appendToAof(cmdArgs);
+      }
+      out.write((":" + maxLen + "\r\n").getBytes(StandardCharsets.UTF_8));
 
     } else if (command.equals("INCR") && cmdArgs.size() >= 2) {
       String key = cmdArgs.get(1);
@@ -958,7 +1163,7 @@ public class Main {
               return new Entry("1", -1);
             }
             try {
-              long current = Long.parseLong(existing.value);
+              long current = Long.parseLong(existing.asString());
               long next = Math.addExact(current, 1L);
               newValHolder[0] = next;
               return new Entry(String.valueOf(next), existing.expiresAt);
@@ -1703,11 +1908,14 @@ public class Main {
     out.write(("-" + msg + "\r\n").getBytes(StandardCharsets.UTF_8));
   }
 
-  private static void writeBulkString(OutputStream out, String val) throws IOException {
-    byte[] bytes = val.getBytes(StandardCharsets.UTF_8);
+  private static void writeBulkBytes(OutputStream out, byte[] bytes) throws IOException {
     out.write(("$" + bytes.length + "\r\n").getBytes(StandardCharsets.UTF_8));
     out.write(bytes);
     out.write("\r\n".getBytes(StandardCharsets.UTF_8));
+  }
+
+  private static void writeBulkString(OutputStream out, String val) throws IOException {
+    writeBulkBytes(out, val.getBytes(StandardCharsets.UTF_8));
   }
 
   private static void writeStringArray(OutputStream out, List<String> items) throws IOException {
